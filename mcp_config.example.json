@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "graph-value-digitizer": {
+      "command": "C:\\Path\\To\\Python\\python.exe",
+      "args": [
+        "-m",
+        "graph_digitizer.mcp_server"
+      ],
+      "cwd": "C:\\Path\\To\\graph_value_digitizer"
+    }
+  }
+}

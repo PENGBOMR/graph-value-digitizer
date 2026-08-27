@@ -1,0 +1,5 @@
+# Add this block to the Codex CLI config used on your machine.
+[mcp_servers.graph_value_digitizer]
+command = "C:\\Path\\To\\graph_value_digitizer\\.venv\\Scripts\\python.exe"
+args = ["-m", "graph_digitizer.mcp_server"]
+cwd = "C:\\Path\\To\\graph_value_digitizer"
