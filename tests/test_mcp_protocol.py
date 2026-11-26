@@ -24,4 +24,15 @@ async def _check_stdio_server() -> list[str]:
 
 def test_mcp_stdio_protocol() -> None:
     names = anyio.run(_check_stdio_server)
-    assert names == ["image_info", "extract_graph_data", "export_graph_data"]
+    expected_v1 = {"image_info", "extract_graph_data", "export_graph_data"}
+    expected_v2 = {
+        "pdf_inspect_figures",
+        "pdf_crop_panel",
+        "pdf_extract_vector_plot",
+        "chart_calibration_view",
+        "chart_zoom_region",
+        "extract_chart_series",
+        "digitize_agent_points",
+    }
+    assert expected_v1.issubset(set(names))
+    assert expected_v2.issubset(set(names))

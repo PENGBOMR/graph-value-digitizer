@@ -1,247 +1,88 @@
-# Graph Value Digitizer：给 ChatGPT / Codex 的项目说明
+# Graph Value Digitizer V0.2：给 AI Agent / 协作助手的项目说明
 
-> 这是一份可以直接提供给 ChatGPT、Codex 或其他编程助手阅读的项目背景说明。它描述了当前已经实现的版本、如何运行、MCP 能做什么，以及下一步应该怎样扩展。
+> 本文档说明 V0.2 的核心架构、CLI/MCP 工具接口、操作流程与已知边界，方便任意多模态 Agent（Claude、Codex、Antigravity、ChatGPT 等）或开发者直接上手。
 
-## 1. 项目目标
+## 1. 项目定位
 
-本项目要做一个类似 GetData Graph Digitizer 的 Windows 软件：把论文、报告或截图中的二维图表转换成可编辑的数据。
+本项目让多模态 AI Agent **直接用自身原生视觉能力 + 本地确定性数学引擎**，从学术论文 PDF 或图表图片中自动提取定量数据，获得类似 GetData Graph Digitizer 和 WebPlotDigitizer 的效果，**无需安装、启动或操控外部 GetData / WebPlotDigitizer 桌面软件**。
 
-典型输入是一张曲线图，例如 PNG、JPG、BMP 或 TIFF。用户打开图片后，指定绘图区和坐标范围，软件识别曲线像素，将像素位置换算成真实的 X/Y 数值，最后导出 CSV 或 JSON。
+核心分工：
 
-当前版本优先处理“单条、颜色相对明确的二维曲线”。它的设计重点是可复核：识别结果会叠加回原图，用户可以先检查曲线是否贴合，再导出数据。
+- **AI Agent 原生视觉负责理解**：识别论文哪一页有哪些图和表、读懂子图（a/b/c）、看清坐标轴刻度文字、单位、对数轴与图例含义、肉眼复核叠加图是否贴合。
+- **本地 Python 引擎负责精确计算**：
+  1. **PDF 矢量直提（首选）**：直接从矢量 PDF 路径读取坐标轴、柱顶、误差棒与折线精确坐标，不受像素锯齿影响，同时用 `pdfplumber` 提取原生文字表格为 CSV。
+  2. **高分辨率视觉标定提取（扫描件 / 栅格图 / 复杂图通用）**：给图画上绝对像素标尺网格、候选绘图区框和前景颜色色板（`*_calib.png`），支持 4 倍局部放大镜（`*_zoom.png`），由 Agent 读准任意两个刻度像素坐标，再由 OpenCV/NumPy 在 CIE Lab 色彩空间按连续性精确提取多曲线、分组柱状图+误差棒、散点+误差棒，或直接换算 Agent 读取的像素点。
+  3. **强制视觉复核**：每次提取自动输出叠加校验图（`*_verify.png`），Agent 必须查看确认贴合后再交付最终 CSV/JSON。
 
-## 2. MCP 在这个项目中的作用
+## 2. 目录结构
 
-MCP（Model Context Protocol，模型上下文协议）是 AI 客户端调用外部工具的一种标准接口。
+- `graph_digitizer/core.py`：坐标映射（线性/对数、四角或任意两刻度标定）、形态学坐标框检测、前景去重调色板检测、RGB/CIE Lab 曲线提取与 CSV 写出。
+- `graph_digitizer/extractors.py`：像素标尺标定图、4 倍放大镜、多曲线连续追踪、垂直/水平分组柱状图与误差棒提取、散点连通域质心与误差棒提取、手工/视觉点换算、校验叠加图渲染。
+- `graph_digitizer/pdf_extract.py`：PDF 图表与图注定位、300 DPI 图区裁剪、原生文字表格转 CSV、按子图高分辨率裁切、PDF 矢量图表直接提取。
+- `graph_digitizer/cli.py`：命令行入口（无需 MCP 即可供任何带终端的 Agent 调用）。
+- `graph_digitizer/mcp_server.py`：stdio MCP Server（10 个工具，完全兼容 V0.1 的 3 个旧工具）。
+- `graph_digitizer/gui.py`：保留的 PySide6 桌面交互工具。
+- `SKILL.md`：面向多模态 Agent 的 5 步标准作业规范。
 
-在本项目中，MCP 不负责替代图像算法，也不负责凭空看懂所有图表。它负责把本地软件的能力暴露给 Codex 或其他支持 MCP 的客户端：
+## 3. 10 个 MCP 工具与对应 CLI 命令
 
-```text
-用户的自然语言请求
-        |
-        v
-Codex / 支持 MCP 的 AI 客户端
-        |
-        | MCP（stdio）
-        v
-本地 graph_digitizer.mcp_server
-        |
-        v
-OpenCV / NumPy / Pillow 图像处理核心
-        |
-        v
-CSV / JSON 数据
-```
+| 阶段 | MCP 工具 | CLI 子命令 | 作用 |
+|---|---|---|---|
+| PDF 发现与表格 | `pdf_inspect_figures` | `pdf-inspect` | 扫描 PDF 图注、导出整页预览与图表裁剪图、提取原生表格 CSV、标记含矢量路径页 |
+| 子图高清裁切 | `pdf_crop_panel` | `pdf-crop` | 按页码与归一化坐标 350 DPI 裁出单个子图，可选同步生成标尺图 |
+| PDF 矢量直提 | `pdf_extract_vector_plot` | `pdf-vector` | 直接读取 PDF 矢量坐标轴、刻度、柱形/误差棒/折线并生成叠加校验图 |
+| 视觉标定辅助 | `chart_calibration_view` | `calib-view` | 生成带像素标尺、自动绘图区框和去重色板的 `*_calib.png` |
+| 亚像素放大 | `chart_zoom_region` | `zoom` | 生成带原图绝对像素坐标的 4 倍局部放大图 |
+| 多图型提取 | `extract_chart_series` | `extract --type curve\|bar\|scatter` | 提取多曲线、柱状图+误差棒、散点+误差棒，并输出 CSV + 叠加图 |
+| 视觉读点换算 | `digitize_agent_points` | `extract --type points` | 把 Agent 直接读出的像素点（箱线图、黑白重叠图）按标定换算并叠加校验 |
+| V0.1 兼容 | `image_info` / `extract_graph_data` / `export_graph_data` | — | 保持 V0.1 参数和返回结构向后兼容 |
 
-例如，配置成功后可以让 Codex 执行类似请求：
-
-> 查看 `C:\data\figure.png` 的尺寸，使用给定的坐标标定提取红色曲线，重采样为 200 个点，并导出到 `C:\data\curve.csv`。
-
-AI 负责理解请求、填写参数和调用工具；本地程序负责确定性地读取图片、匹配颜色、转换坐标和写文件。
-
-## 3. 当前 MCP 工具
-
-### `image_info`
-
-读取图片的基本信息，并估计可能的前景曲线颜色。
-
-输入：
-
-```json
-{
-  "image_path": "C:\\data\\figure.png"
-}
-```
-
-返回内容包括：图片绝对路径、宽度、高度、估计的 RGB 颜色。
-
-### `extract_graph_data`
-
-在用户提供坐标标定后提取曲线数据。
-
-主要参数：
-
-```json
-{
-  "image_path": "C:\\data\\figure.png",
-  "calibration": {
-    "x_pixel_min": 120,
-    "x_pixel_max": 930,
-    "y_pixel_top": 80,
-    "y_pixel_bottom": 620,
-    "x_data_min": 0,
-    "x_data_max": 100,
-    "y_data_min": 0,
-    "y_data_max": 1,
-    "x_scale": "linear",
-    "y_scale": "linear"
-  },
-  "color": [220, 50, 50],
-  "tolerance": 70,
-  "samples": 200,
-  "roi": [120, 80, 930, 620],
-  "output_csv": "C:\\data\\figure_curve.csv"
-}
-```
-
-说明：
-
-- `x_pixel_min` 和 `x_pixel_max` 是绘图区左、右边界的像素 X 坐标。
-- `y_pixel_top` 和 `y_pixel_bottom` 是绘图区上、下边界的像素 Y 坐标。
-- `x_data_*`、`y_data_*` 是对应坐标轴的真实数值范围。
-- `x_scale`、`y_scale` 可以是 `linear` 或 `log`。
-- `color` 是目标曲线颜色，顺序为 RGB。
-- `tolerance` 越大，允许的颜色差异越大；过大可能把网格线或其他曲线一起识别。
-- `samples` 是输出点数。
-- `roi` 是可选的像素区域 `[left, top, right, bottom]`。
-- 指定 `output_csv` 后，工具会直接写出 CSV，并在返回值中给出路径。
-
-返回内容包括：标定参数、使用的颜色、点数和形如 `[{"x": ..., "y": ...}]` 的数据点。
-
-### `export_graph_data`
-
-把已经得到的数据点写成 CSV 或 JSON。
-
-```json
-{
-  "points": [
-    {"x": 0.0, "y": 0.25},
-    {"x": 1.0, "y": 0.31}
-  ],
-  "output_path": "C:\\data\\curve.json",
-  "format": "json"
-}
-```
-
-`format` 支持 `csv` 和 `json`。
-
-## 4. Windows 本地运行
-
-项目目录：
-
-```text
-E:\codex_work\codex-test\graph_value_digitizer
-```
-
-安装依赖：
+## 4. 本地安装与运行
 
 ```powershell
-cd E:\codex_work\codex-test\graph_value_digitizer
+cd <你的仓库目录>\graph-value-digitizer
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
+python -m pip install -e . --no-deps --no-build-isolation
 ```
 
-启动桌面界面：
+常用命令示例：
 
 ```powershell
-python run_gui.py
+# 1. 扫描论文 PDF 的图表与原生表格
+python -m graph_digitizer.cli pdf-inspect paper.pdf --out-dir ./work
+
+# 2. 尝试矢量直提（适合 matplotlib / R / Origin 导出的矢量 PDF）
+python -m graph_digitizer.cli pdf-vector paper.pdf --page 1 --out-csv ./work/fig1.csv --verify ./work/fig1_verify.png
+
+# 3. 矢量不适用或面对 PNG/JPG 时，先生成带像素标尺与色板的标定图
+python -m graph_digitizer.cli calib-view ./work/fig1_panel_a.png --out ./work/fig1_calib.png
+
+# 4. 读取标尺刻度后，用配置文件执行提取并输出叠加校验图
+python -m graph_digitizer.cli extract ./work/fig1_panel_a.png --type bar --config ./work/job.json --out-csv ./work/fig1_bars.csv --verify ./work/fig1_verify.png
 ```
 
-也可以直接运行项目中的 `start_gui.ps1`。
+桌面 GUI 仍可通过 `python run_gui.py` 启动。
 
-GUI 操作顺序：
+## 5. MCP 配置
 
-1. 打开图片。
-2. 按顺序点击绘图区的左下、右下、左上、右上四个角点。
-3. 填写 X/Y 轴真实范围。
-4. 选择线性或对数坐标。
-5. 选择曲线 RGB 颜色，调整颜色容差。
-6. 点击“提取曲线”。
-7. 检查原图上的青色叠加线。
-8. 确认后导出 CSV。
+参考仓库内的 `codex_config.example.toml` 或 `mcp_config.example.json`，将占位路径替换为你本机的 Python 解释器和仓库目录即可。Server 通过 stdio 通信，不监听网络端口。
 
-## 5. Codex MCP 配置
-
-项目提供了 `codex_config.example.toml`。把其中两个路径替换成机器上的真实路径，然后加入 Codex CLI 配置：
-
-```toml
-[mcp_servers.graph_value_digitizer]
-command = "E:\\codex_work\\codex-test\\graph_value_digitizer\\.venv\\Scripts\\python.exe"
-args = ["-m", "graph_digitizer.mcp_server"]
-cwd = "E:\\codex_work\\codex-test\\graph_value_digitizer"
-```
-
-MCP Server 使用 stdio，不需要手动占用端口。也可以手动检查：
+## 6. 测试与验证
 
 ```powershell
-cd E:\codex_work\codex-test\graph_value_digitizer
-python -m graph_digitizer.mcp_server
+python -m pytest -v
 ```
 
-注意：不同 Codex、ChatGPT、Cursor 或其他客户端的 MCP 配置位置和字段名称可能不同，应以对应客户端的当前文档为准。OpenAI 官方 MCP 文档见：
+当前测试覆盖：
+- V0.1 坐标换算、线性/对数映射、单曲线提取、CSV/JSON 导出、MCP 兼容调用与 stdio 协议；
+- V0.2 任意双刻度标定、多曲线 CIE Lab 分离、垂直/水平柱状图与误差棒提取、散点连通域提取、Agent 读点换算；
+- 合成 3 页学术论文 PDF 的图表发现、原生表格 CSV 抽取、矢量分组柱状图与误差棒直提。
 
-<https://developers.openai.com/api/docs/mcp>
+## 7. 当前边界与安全说明
 
-## 6. ChatGPT 与本地 MCP 的边界
-
-把这份说明发给 ChatGPT，可以让 ChatGPT 理解项目架构、接口和下一步开发任务；但普通的云端 ChatGPT 对话不会因为读到了本说明，就自动获得你电脑上的文件访问权，也不会自动连接到本地 MCP Server。
-
-要真正调用本地工具，必须满足以下条件：
-
-- 当前 AI 客户端本身支持 MCP。
-- 客户端允许启动本地 stdio Server，或允许连接一个已部署的 MCP Server。
-- 你明确配置了项目的 Python 路径和工作目录。
-- 目标图片路径对本地 Server 可读，输出目录可写。
-
-因此，“给 ChatGPT 看说明”与“让 ChatGPT 实际调用电脑上的 MCP”是两件事。前者只需要这份文档；后者还需要在支持本地 MCP 的客户端中完成配置和权限授权。
-
-## 7. 给 ChatGPT 的推荐提问模板
-
-可以把下面这段和本说明一起发给 ChatGPT：
-
-```text
-请阅读《给ChatGPT的项目说明.md》。这是一个 Windows 二维曲线数字化项目，已经有 PySide6 GUI、NumPy/Pillow 图像核心和 stdio MCP Server。
-
-请在不破坏现有功能的前提下，优先帮我完成以下任务：
-1. 检查当前实现是否能正确处理我的样例图片；
-2. 如果不能，说明是坐标标定、颜色分割、重采样还是 MCP 配置的问题；
-3. 给出最小可验证的代码修改；
-4. 保持 MCP 工具参数向后兼容；
-5. 修改后运行现有测试，并补充针对新行为的测试。
-
-当前阶段不要假设云端 ChatGPT 自动拥有本地文件权限。需要读取图片时，请明确告诉我应该在本地 MCP 客户端中执行什么配置或命令。
-```
-
-## 8. 当前已验证内容
-
-当前项目已经验证：
-
-- 核心坐标换算测试通过。
-- 线性和对数坐标测试通过。
-- 合成红色曲线提取测试通过。
-- CSV/JSON 导出测试通过。
-- MCP 工具直接调用测试通过。
-- MCP stdio 握手和工具列表测试通过。
-- PySide6 GUI 无窗口实例化和绘制检查通过。
-
-运行测试：
-
-```powershell
-cd E:\codex_work\codex-test\graph_value_digitizer
-python -m pytest -q
-```
-
-预期结果：`7 passed`。
-
-## 9. 当前限制与后续路线
-
-当前版本不是全自动的 GetData 商业级替代品，主要限制是：
-
-- 需要用户手动标定绘图区和真实坐标范围。
-- 当前主要针对单条颜色相对明确的曲线。
-- 尚未实现坐标轴数字 OCR 自动标定。
-- 尚未实现多曲线自动分离。
-- 尚未实现表格 OCR、柱状图和复杂重叠曲线的专用算法。
-
-推荐的后续开发顺序：
-
-1. 增加 OCR 自动读取坐标轴刻度。
-2. 增加颜色聚类和图例辅助的多曲线分离。
-3. 增加散点图、柱状图和表格识别模式。
-4. 增加 GUI 中的点删除、拖拽修正和局部重提取。
-5. 使用 PyInstaller 打包成无需 Python 环境的 Windows 安装包。
-
-## 10. 安全说明
-
-MCP 工具可以读取本地图片并写入用户指定的 CSV/JSON 路径。配置到 AI 客户端时，只应授权必要的项目目录；不要把整个磁盘或包含敏感资料的目录开放给 Server。对任何写文件操作，都应先确认输出路径和文件内容。
+- 双 Y 轴图需对左轴和右轴分别标定提取后再合并。
+- 扫描件表格或图片表格无法被 `pdfplumber` 直接读出，需由 Agent 视觉读取或借助 OCR。
+- 黑白同色重叠折线、箱线图、热图色条优先用 `zoom` + `points` 模式由 Agent 视觉定位再换算。
+- 配置本地 MCP 时，仅开放所需工作目录，写出 CSV/JSON 前应确认输出路径。

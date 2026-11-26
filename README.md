@@ -1,79 +1,122 @@
-# Graph Value Digitizer
+# Graph Value Digitizer (V0.2)
 
-一个面向 Windows 的二维图片曲线数字化 MVP，目标是替代手工从图中读取数值的重复工作，并通过本地 MCP Server 让支持 MCP 的 Codex 客户端调用识别能力。
+> 让具备原生视觉能力的 AI Agent 直接从学术论文 PDF 和二维图表中提取可靠数据：融合 **PDF 矢量零误差直提**、**原生视觉像素标尺/放大镜标定**、**多曲线/柱状图+误差棒/散点提取**与**强制视觉复核叠加图**，无需调用外部 GetData Graph Digitizer 或 WebPlotDigitizer 软件。
+>
+> *PDF & 2-D chart data digitization engine for native-vision agents (MCP Server + CLI + Agent Skill + PySide6 GUI).*
 
-## 已实现
+---
 
-- PNG、JPG、BMP、TIFF 图片加载
-- 四点标定二维坐标区域：左下、右下、左上、右上
-- 线性坐标和对数坐标
-- 按 RGB 颜色和容差提取单条曲线
-- 可重采样为指定点数
-- 在原图上叠加提取曲线，便于人工核对
-- CSV、JSON 导出
-- MCP 工具：`image_info`、`extract_graph_data`、`export_graph_data`
+## 为什么不用盲猜，也不用外挂外部软件
 
-## 安装
+直接让大模型看原图报数字，很容易偏差 5%–20% 甚至编造中间点；而手点 GetData / WebPlotDigitizer 在批量读论文时太耗时。V0.2 把**Agent 原生视觉擅长理解语义**与**程序擅长做亚像素与矢量计算**分成两层：
 
-在 PowerShell 中运行：
+1. **PDF 论文自动扫描**：从整篇论文 PDF 中提取所有图注（`Figure 1`、`Table 1`）、高清裁切每张图与子图面板，并顺手用 `pdfplumber` 抽取原生文字表格为 CSV。
+2. **现代矢量 PDF 零误差直提（优先快路径）**：针对 matplotlib、R ggplot2、Origin、Illustrator 导出的现代期刊 PDF，直接读取 PDF 矢量坐标轴、刻度文字（校验线性拟合 $R^2 \ge 0.995$）、矢量折线顶点、柱状图高度与误差棒端点，免去像素噪声。
+3. **Agent 原生视觉像素标尺与 4× 放大镜（光栅/扫描图路径）**：自动检测绘图区轴框并提取前景主色板（RGB），生成带精确像素坐标网格的 `*_calib.png` 和局部 `4×` 放大图；Agent 用原生视觉看图就能读出 ±1 px 级精度的刻度坐标和图例颜色对应关系。
+4. **多图型确定性提取 + 强制视觉叠加复核**：支持单/多条曲线（CIE Lab 色距 + 连续性追踪）、纵/横分组柱状图与自动误差棒（SD/SE/CI）、散点图质心以及复杂图的 Agent 视觉点读换算（适用于箱线图、黑白重叠符号）。每次提取均输出 `*_verify.png` 叠加复核图，让 Agent 回看确认严丝合缝再交付 CSV/JSON。
+
+---
+
+## 支持的提取能力
+
+| 场景 | 工具（MCP / CLI） | 输出 |
+|---|---|---|
+| 整篇论文 PDF 扫描有用图表与原生表格 | `pdf_inspect_figures` / `pdf-inspect` | 高清图裁切 PNG、整页预览、图注清单、表格 CSV |
+| 多面板子图（Panel a/b/c）超清裁切 | `pdf_crop_panel` / `pdf-crop` | 350 DPI 子图 PNG + 自动附带标定网格图 `*_calib.png` |
+| 现代矢量 PDF 曲线 / 柱状图+误差棒直提 | `pdf_extract_vector_plot` / `pdf-vector` | 精确 CSV + 刻度拟合 $R^2$ + `*_verify.png` |
+| 光栅图生成标定标尺与色板图 | `chart_calibration_view` / `calib-view` | 带像素坐标网格、自动轴框与 RGB 色板的参考图 |
+| 局部 4× 像素放大镜 | `chart_zoom_region` / `zoom` | 带原图绝对像素坐标的 4× 细网格放大图 |
+| 单/多曲线、柱状图+误差棒、散点图提取 | `extract_chart_series` / `extract --type curve\|bar\|scatter` | 结构化 CSV/JSON + `*_verify.png` 复核图 |
+| 任意像素点精密换算（箱线图/复杂重叠图） | `digitize_agent_points` / `extract --type points` | 精确换算 CSV/JSON + 十字准星复核图 |
+| V0.1 兼容基础工具与桌面手点界面 | `image_info`、`extract_graph_data`、`export_graph_data`、`run_gui.py` | 与旧版 100% 兼容 |
+
+---
+
+## 快速安装
+
+要求：**Python 3.11+**
 
 ```powershell
-cd E:\codex_work\codex-test\graph_value_digitizer
+git clone https://github.com/PENGBOMR/graph-value-digitizer.git
+cd graph-value-digitizer
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
+python -m pip install -e . --no-deps --no-build-isolation
 ```
 
-如果 PowerShell 禁止执行虚拟环境脚本，可以直接使用 `.venv\Scripts\python.exe` 执行下面的命令。
+---
 
-## 启动桌面软件
+## 三种使用方式
 
-```powershell
-python run_gui.py
+### 方式一：配合 Agent Skill + CLI（零 MCP 配置，推荐）
+
+直接把仓库根目录的 [SKILL.md](./SKILL.md) 放进 Codex、Antigravity 或 Claude Code 的技能目录，让 Agent 按 5 步规范直接调 CLI 并用原生视觉看图：
+
+```bash
+# 1. 扫描论文 PDF，自动找出所有 Figure、图注、高清裁图和原生表格 CSV
+python -m graph_digitizer.cli pdf-inspect paper.pdf --out-dir ./work --dpi 300
+
+# 2. 若是矢量 PDF 图，先试零误差矢量直提
+python -m graph_digitizer.cli pdf-vector paper.pdf --page 2 --out-csv ./work/fig2.csv --verify ./work/fig2_verify.png
+
+# 3. 若是扫描图或复杂子图，先生成带像素网格和 RGB 色板的标定图供 Agent 视觉读取
+python -m graph_digitizer.cli calib-view ./work/page_02_fig_01.png --out ./work/fig2_calib.png
+
+# 4. 对局部坐标刻度或密集点做 4x 放大读数
+python -m graph_digitizer.cli zoom ./work/page_02_fig_01.png --box 40,420,140,520 --out ./work/origin_zoom.png
+
+# 5. 按 Agent 读出的标定（支持 4 角点或任意双刻度点 x_ticks/y_ticks）与颜色提取并生成复核图
+python -m graph_digitizer.cli extract ./work/page_02_fig_01.png --type bar --config job.json --out-csv ./work/fig2_bars.csv --verify ./work/fig2_verify.png
 ```
 
-使用顺序：打开图片，按顺序点击绘图区四个角点，填写坐标实际范围，选择曲线颜色，点击“提取曲线”，确认叠加线后导出 CSV。
+`job.json` 示例（支持任意双刻度点标定，不要求刻度落在绘图框四角）：
 
-## 启动 MCP Server
+```json
+{
+  "calibration": {
+    "x_ticks": [[120, 0], [820, 100]],
+    "y_ticks": [[540, 0], [90, 80]],
+    "x_scale": "linear",
+    "y_scale": "linear"
+  },
+  "series_list": [
+    {"name": "Control", "color": [31, 119, 180], "tolerance": 25},
+    {"name": "Warming", "color": [214, 39, 40], "tolerance": 25}
+  ],
+  "detect_error_bars": true,
+  "category_labels": ["Forest", "Grassland", "Wetland"]
+}
+```
 
-MCP Server 使用 stdio，不需要监听端口：
+### 方式二：作为本地 MCP Server 接入 Codex / Antigravity / Cursor
+
+MCP Server 使用 stdio 通信，无需监听端口：
 
 ```powershell
 python -m graph_digitizer.mcp_server
 ```
 
-将 `codex_config.example.toml` 中的 Python 路径和项目路径替换成实际路径，然后把这一段加入 Codex CLI 的配置文件。对于其他 MCP 客户端，可以参考 `mcp_config.example.json`。不同客户端的配置文件位置和外层字段可能不同，但核心配置是：使用项目虚拟环境的 Python，工作目录指向本项目，参数为 `-m graph_digitizer.mcp_server`。
+参考 [codex_config.example.toml](./codex_config.example.toml) 或 [mcp_config.example.json](./mcp_config.example.json) 填入本机虚拟环境 Python 与项目路径后，客户端将自动挂载全部 10 个工具。
 
-### `extract_graph_data` 示例参数
+### 方式三：PySide6 桌面界面
 
-```json
-{
-  "image_path": "C:\\data\\figure.png",
-  "calibration": {
-    "x_pixel_min": 120,
-    "x_pixel_max": 930,
-    "y_pixel_top": 80,
-    "y_pixel_bottom": 620,
-    "x_data_min": 0,
-    "x_data_max": 100,
-    "y_data_min": 0,
-    "y_data_max": 1,
-    "x_scale": "linear",
-    "y_scale": "linear"
-  },
-  "color": [220, 50, 50],
-  "tolerance": 70,
-  "samples": 200,
-  "output_csv": "C:\\data\\figure_curve.csv"
-}
+```powershell
+python run_gui.py
 ```
 
-## 当前边界
+---
 
-这版优先保证可解释、可复核的二维单曲线提取。自动识别坐标轴文字、多曲线分离、表格 OCR、柱状图和复杂重叠曲线属于下一阶段；MCP 是调用层，不能替代这些图像算法。
+## 诚实边界
+
+- **矢量直提依赖 PDF 自身结构**：仅在 PDF 含真实矢量路径且刻度线性回归 $R^2 \ge 0.995$ 时返回成功；遇到扫描件、对数坐标轴或无文本刻度图时，会明确返回 `success: false` 并交由 Agent 视觉标定流程处理，绝不瞎猜。
+- **视觉复核不可省略**：无论矢量提取还是光栅提取，都必须由 Agent（或人工）检查 `*_verify.png` 叠加图确认标定框、曲线、柱顶与误差棒完全贴合原图后再纳入科研统计。
+- **复杂黑白重叠图建议用点读模式**：当多组数据同为纯黑色、仅靠实心/空心形状区分或为箱线图时，应使用 `zoom` + `digitize_agent_points`（`--type points`）由 Agent 视觉逐点读出像素坐标再由脚本精确换算。
+
+---
 
 ## 测试
 
 ```powershell
-python -m pytest
+python -m pytest -v
 ```

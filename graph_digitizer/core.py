@@ -1,7 +1,9 @@
 """Deterministic image-to-data extraction primitives.
 
-The MVP assumes a 2-D plot with an approximately rectangular plot area. The
-calibration is explicit so a user can correct the result on difficult images.
+Supports both explicit 4-corner plot-box calibration and arbitrary 2-tick-per-axis
+calibration (like GetData Graph Digitizer / WebPlotDigitizer), linear and log
+scales, perceptual CIE Lab or RGB color matching, automatic plot-box detection,
+and dominant curve/bar palette discovery.
 """
 
 from __future__ import annotations
@@ -11,8 +13,9 @@ import csv
 import json
 import math
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -26,13 +29,22 @@ def load_image_rgb(image_path: str | Path) -> np.ndarray:
         return np.asarray(image.convert("RGB"), dtype=np.uint8).copy()
 
 
+def save_image_rgb(image_rgb: np.ndarray, output_path: str | Path) -> Path:
+    """Save an RGB uint8 numpy array to disk."""
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.asarray(image_rgb, dtype=np.uint8), mode="RGB").save(path)
+    return path
+
+
 @dataclass(frozen=True)
 class AxisCalibration:
     """Mapping between plot pixels and data coordinates.
 
-    Pixel origin is the top-left of the image. ``left/right`` bound X and
-    ``top/bottom`` bound Y. Data ranges may be descending, but log axes must
-    contain positive values.
+    Pixel origin is the top-left of the image. ``x_pixel_min/x_pixel_max`` bound
+    the calibrated X reference span and ``y_pixel_top/y_pixel_bottom`` bound the
+    calibrated Y reference span. Data ranges may be descending, but log axes must
+    contain strictly positive values.
     """
 
     x_pixel_min: float
@@ -70,16 +82,20 @@ class AxisCalibration:
             return (np.asarray(value) - low) / (high - low)
         return (np.log(np.asarray(value)) - math.log(low)) / (math.log(high) - math.log(low))
 
-    def pixel_to_data(self, x_pixel: np.ndarray | float, y_pixel: np.ndarray | float) -> tuple[np.ndarray | float, np.ndarray | float]:
+    def pixel_to_data(
+        self, x_pixel: np.ndarray | float, y_pixel: np.ndarray | float
+    ) -> tuple[np.ndarray | float, np.ndarray | float]:
         """Convert image pixels to data values; image Y is inverted."""
-        tx = (np.asarray(x_pixel) - self.x_pixel_min) / (self.x_pixel_max - self.x_pixel_min)
-        ty = (self.y_pixel_bottom - np.asarray(y_pixel)) / (self.y_pixel_bottom - self.y_pixel_top)
+        tx = (np.asarray(x_pixel, dtype=np.float64) - self.x_pixel_min) / (self.x_pixel_max - self.x_pixel_min)
+        ty = (self.y_pixel_bottom - np.asarray(y_pixel, dtype=np.float64)) / (self.y_pixel_bottom - self.y_pixel_top)
         return (
             self._interpolate(tx, self.x_data_min, self.x_data_max, self.x_scale),
             self._interpolate(ty, self.y_data_min, self.y_data_max, self.y_scale),
         )
 
-    def data_to_pixel(self, x_data: np.ndarray | float, y_data: np.ndarray | float) -> tuple[np.ndarray | float, np.ndarray | float]:
+    def data_to_pixel(
+        self, x_data: np.ndarray | float, y_data: np.ndarray | float
+    ) -> tuple[np.ndarray | float, np.ndarray | float]:
         """Convert data values to image pixels; image Y is inverted."""
         tx = self._fraction(x_data, self.x_data_min, self.x_data_max, self.x_scale)
         ty = self._fraction(y_data, self.y_data_min, self.y_data_max, self.y_scale)
@@ -88,12 +104,73 @@ class AxisCalibration:
             self.y_pixel_bottom - ty * (self.y_pixel_bottom - self.y_pixel_top),
         )
 
+    def plot_box(self) -> list[float]:
+        """Return ``[left, top, right, bottom]`` pixel bounding box."""
+        return [self.x_pixel_min, self.y_pixel_top, self.x_pixel_max, self.y_pixel_bottom]
+
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, values: dict[str, object]) -> "AxisCalibration":
-        return cls(**values)
+    def from_tick_points(
+        cls,
+        x_tick_1: tuple[float, float],
+        x_tick_2: tuple[float, float],
+        y_tick_1: tuple[float, float],
+        y_tick_2: tuple[float, float],
+        x_scale: str = "linear",
+        y_scale: str = "linear",
+    ) -> "AxisCalibration":
+        """Build calibration from any two known X tick points and any two Y tick points.
+
+        Each tick is ``(pixel_coordinate, data_value)``. Order does not matter;
+        pixel coordinates are sorted automatically (left->right for X, top->bottom for Y).
+        """
+        (xp1, xv1), (xp2, xv2) = sorted([x_tick_1, x_tick_2], key=lambda pair: pair[0])
+        (yp_top, yv_top), (yp_bot, yv_bot) = sorted([y_tick_1, y_tick_2], key=lambda pair: pair[0])
+        return cls(
+            x_pixel_min=float(xp1),
+            x_pixel_max=float(xp2),
+            y_pixel_top=float(yp_top),
+            y_pixel_bottom=float(yp_bot),
+            x_data_min=float(xv1),
+            x_data_max=float(xv2),
+            y_data_min=float(yv_bot),
+            y_data_max=float(yv_top),
+            x_scale=x_scale,
+            y_scale=y_scale,
+        )
+
+    @classmethod
+    def from_dict(cls, values: dict[str, Any]) -> "AxisCalibration":
+        """Create calibration from either standard 4-edge dict or ``x_ticks``/``y_ticks`` pairs."""
+        if "x_ticks" in values and "y_ticks" in values:
+            xt = values["x_ticks"]
+            yt = values["y_ticks"]
+            if len(xt) != 2 or len(yt) != 2:
+                raise ValueError("x_ticks and y_ticks must each contain two [pixel, value] pairs")
+            return cls.from_tick_points(
+                (float(xt[0][0]), float(xt[0][1])),
+                (float(xt[1][0]), float(xt[1][1])),
+                (float(yt[0][0]), float(yt[0][1])),
+                (float(yt[1][0]), float(yt[1][1])),
+                x_scale=str(values.get("x_scale", "linear")),
+                y_scale=str(values.get("y_scale", "linear")),
+            )
+        allowed = {
+            "x_pixel_min",
+            "x_pixel_max",
+            "y_pixel_top",
+            "y_pixel_bottom",
+            "x_data_min",
+            "x_data_max",
+            "y_data_min",
+            "y_data_max",
+            "x_scale",
+            "y_scale",
+        }
+        filtered = {k: v for k, v in values.items() if k in allowed}
+        return cls(**filtered)
 
 
 def estimate_curve_color(image_rgb: np.ndarray) -> tuple[int, int, int]:
@@ -125,29 +202,258 @@ def _normalise_roi(roi: Sequence[float] | None, width: int, height: int) -> tupl
     return left, top, right, bottom
 
 
+def color_distance_map(
+    crop_rgb: np.ndarray,
+    target_rgb: Sequence[int],
+    color_space: str = "rgb",
+) -> np.ndarray:
+    """Compute per-pixel color distance in RGB or CIE Lab space."""
+    target = np.asarray(target_rgb, dtype=np.float32)
+    if target.shape != (3,):
+        raise ValueError("color must contain three RGB values")
+    if color_space.lower() == "rgb":
+        return np.sqrt(np.sum((crop_rgb.astype(np.float32) - target) ** 2, axis=2))
+    if color_space.lower() == "lab":
+        crop_lab = cv2.cvtColor(crop_rgb.astype(np.uint8), cv2.COLOR_RGB2Lab).astype(np.float32)
+        t_patch = np.clip(target, 0, 255).astype(np.uint8).reshape(1, 1, 3)
+        t_lab = cv2.cvtColor(t_patch, cv2.COLOR_RGB2Lab).astype(np.float32).reshape(1, 1, 3)
+        # Scale OpenCV Lab (L:0-255, a/b:0-255 centered at 128) to standard CIE Lab units
+        diff = crop_lab - t_lab
+        diff[:, :, 0] *= 100.0 / 255.0
+        return np.sqrt(np.sum(diff ** 2, axis=2))
+    raise ValueError("color_space must be 'rgb' or 'lab'")
+
+
+def detect_plot_box(image_rgb: np.ndarray) -> dict[str, Any]:
+    """Detect the primary rectangular plot-axis bounding box in a 2-D chart image.
+
+    Uses morphological line extraction (long horizontal and vertical dark segments)
+    to locate the left Y axis, bottom X axis, and optional top/right frame lines.
+    Returns ``{"plot_box": [left, top, right, bottom], "confidence": float, "method": str}``.
+    """
+    height, width = image_rgb.shape[:2]
+    gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
+    # Dark lines relative to white/light background
+    dark = (gray < 170).astype(np.uint8) * 255
+
+    min_h_len = max(25, int(width * 0.25))
+    min_v_len = max(25, int(height * 0.25))
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (min_h_len, 1))
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, min_v_len))
+    h_lines = cv2.morphologyEx(dark, cv2.MORPH_OPEN, h_kernel)
+    v_lines = cv2.morphologyEx(dark, cv2.MORPH_OPEN, v_kernel)
+
+    row_counts = (h_lines > 0).sum(axis=1)
+    col_counts = (v_lines > 0).sum(axis=0)
+
+    def _cluster_indices(indices: np.ndarray) -> list[int]:
+        if indices.size == 0:
+            return []
+        groups: list[list[int]] = [[int(indices[0])]]
+        for idx in indices[1:]:
+            if int(idx) - groups[-1][-1] <= 3:
+                groups[-1].append(int(idx))
+            else:
+                groups.append([int(idx)])
+        return [int(round(float(np.median(g)))) for g in groups]
+
+    h_candidates = _cluster_indices(np.flatnonzero(row_counts >= min_h_len))
+    v_candidates = _cluster_indices(np.flatnonzero(col_counts >= min_v_len))
+
+    # Filter out outer page frame borders within 2 px of image edges unless nothing else exists
+    inner_h = [y for y in h_candidates if 2 < y < height - 3] or h_candidates
+    inner_v = [x for x in v_candidates if 2 < x < width - 3] or v_candidates
+
+    if not inner_h or not inner_v:
+        pad_x = max(1, int(round(width * 0.12)))
+        pad_y = max(1, int(round(height * 0.12)))
+        return {
+            "plot_box": [pad_x, pad_y, width - pad_x, height - pad_y],
+            "confidence": 0.1,
+            "method": "fallback_margin",
+        }
+
+    # Bottom axis: strongest horizontal line in lower half; left axis: strongest vertical line in left half
+    bottom_pool = [y for y in inner_h if y >= height * 0.45] or inner_h
+    bottom = max(bottom_pool, key=lambda y: (int(row_counts[y]), y))
+
+    left_pool = [x for x in inner_v if x <= width * 0.55] or inner_v
+    left = max(left_pool, key=lambda x: (int(col_counts[x]), -x))
+
+    # Top boundary: check if there is a top frame line; else use top extent of the left vertical axis
+    top_pool = [y for y in inner_h if y < bottom - height * 0.2]
+    if top_pool:
+        top = min(top_pool, key=lambda y: (y, -int(row_counts[y])))
+    else:
+        ys_on_left = np.flatnonzero(v_lines[:, max(0, left - 1) : min(width, left + 2)].any(axis=1))
+        top = int(ys_on_left[0]) if ys_on_left.size else max(0, int(round(height * 0.08)))
+
+    # Right boundary: check for right frame line; else use rightmost extent of the bottom horizontal axis
+    right_pool = [x for x in inner_v if x > left + width * 0.2]
+    if right_pool:
+        right = max(right_pool, key=lambda x: (x, int(col_counts[x])))
+    else:
+        xs_on_bottom = np.flatnonzero(h_lines[max(0, bottom - 1) : min(height, bottom + 2), :].any(axis=0))
+        right = int(xs_on_bottom[-1]) if xs_on_bottom.size else min(width - 1, int(round(width * 0.92)))
+
+    if right <= left + 10 or bottom <= top + 10:
+        pad_x = max(1, int(round(width * 0.12)))
+        pad_y = max(1, int(round(height * 0.12)))
+        return {
+            "plot_box": [pad_x, pad_y, width - pad_x, height - pad_y],
+            "confidence": 0.15,
+            "method": "fallback_degenerate",
+        }
+
+    h_ratio = min(1.0, float(row_counts[bottom]) / max(1.0, float(right - left)))
+    v_ratio = min(1.0, float(col_counts[left]) / max(1.0, float(bottom - top)))
+    confidence = round(0.5 * (h_ratio + v_ratio), 3)
+    return {
+        "plot_box": [int(left), int(top), int(right), int(bottom)],
+        "confidence": confidence,
+        "method": "morphological_axes",
+    }
+
+
+def detect_plot_palette(
+    image_rgb: np.ndarray,
+    roi: Sequence[float] | None = None,
+    max_colors: int = 8,
+    include_achromatic_dark: bool = True,
+) -> list[dict[str, Any]]:
+    """Discover dominant foreground curve/bar/marker colors inside the plot region."""
+    height, width = image_rgb.shape[:2]
+    left, top, right, bottom = _normalise_roi(roi, width, height)
+    # Inset slightly when ROI is large to avoid counting the plot border box
+    if right - left > 20 and bottom - top > 20:
+        left, top, right, bottom = left + 3, top + 3, right - 3, bottom - 3
+    crop = image_rgb[top : bottom + 1, left : right + 1]
+    pixels = crop.reshape(-1, 3).astype(np.int16)
+    total_px = max(1, pixels.shape[0])
+
+    spread = pixels.max(axis=1) - pixels.min(axis=1)
+    brightness = pixels.mean(axis=1)
+
+    # Chromatic foreground pixels
+    chrom_mask = (spread >= 30) & (brightness < 245) & (brightness > 15)
+    chrom_px = pixels[chrom_mask]
+
+    entries: list[dict[str, Any]] = []
+    if chrom_px.shape[0] >= 10:
+        # Quantize to 16-level RGB bins to merge antialiasing, then compute exact median RGB per bin
+        quant = (chrom_px // 24) * 24 + 12
+        uniq, counts = np.unique(quant, axis=0, return_counts=True)
+        order = np.argsort(-counts)
+        merged: list[tuple[np.ndarray, int]] = []
+        for idx in order:
+            c_bin = uniq[idx]
+            cnt = int(counts[idx])
+            if cnt < max(8, int(total_px * 0.0002)):
+                continue
+            # Merge bins close in RGB space (distance < 48)
+            placed = False
+            for m_i, (m_rgb, m_cnt) in enumerate(merged):
+                if float(np.linalg.norm(m_rgb - c_bin)) < 48.0:
+                    merged[m_i] = ((m_rgb * m_cnt + c_bin * cnt) / (m_cnt + cnt), m_cnt + cnt)
+                    placed = True
+                    break
+            if not placed and len(merged) < max_colors * 3:
+                merged.append((c_bin.astype(np.float64), cnt))
+
+        refined: list[dict[str, Any]] = []
+        for center, cnt in sorted(merged, key=lambda x: -x[1]):
+            # Refine representative RGB as median of matching pixels
+            dists = np.linalg.norm(chrom_px - center, axis=1)
+            near = chrom_px[dists <= 40]
+            rep = np.median(near, axis=0).round().astype(int).tolist() if near.size else center.round().astype(int).tolist()
+            r, g, b = [int(max(0, min(255, v))) for v in rep]
+            rep_vec = np.array([r, g, b], dtype=np.float64)
+            # Deduplicate antialiasing clusters that converge to the same or nearly identical refined RGB
+            dup = False
+            for existing in refined:
+                ex_vec = np.array(existing["rgb"], dtype=np.float64)
+                if float(np.linalg.norm(rep_vec - ex_vec)) < 36.0:
+                    existing["pixel_count"] += cnt
+                    existing["ratio"] = round(existing["pixel_count"] / total_px, 5)
+                    dup = True
+                    break
+            if not dup:
+                refined.append(
+                    {
+                        "rgb": [r, g, b],
+                        "hex": f"#{r:02x}{g:02x}{b:02x}",
+                        "pixel_count": cnt,
+                        "ratio": round(cnt / total_px, 5),
+                        "kind": "chromatic",
+                    }
+                )
+        entries.extend(sorted(refined, key=lambda x: -x["pixel_count"])[: max(1, max_colors - (1 if include_achromatic_dark else 0))])
+
+    if include_achromatic_dark:
+        dark_mask = (spread < 30) & (brightness < 90)
+        dark_cnt = int(dark_mask.sum())
+        if dark_cnt >= max(15, int(total_px * 0.0004)):
+            dark_rep = np.median(pixels[dark_mask], axis=0).round().astype(int).tolist()
+            r, g, b = [int(max(0, min(255, v))) for v in dark_rep]
+            entries.append(
+                {
+                    "rgb": [r, g, b],
+                    "hex": f"#{r:02x}{g:02x}{b:02x}",
+                    "pixel_count": dark_cnt,
+                    "ratio": round(dark_cnt / total_px, 5),
+                    "kind": "dark_achromatic",
+                }
+            )
+
+    return entries[:max_colors]
+
+
 def extract_curve_pixels(
     image_rgb: np.ndarray,
     color: Sequence[int] | None = None,
     tolerance: float = 70,
     roi: Sequence[float] | None = None,
     min_matches_per_column: int = 1,
+    color_space: str = "rgb",
+    track_continuity: bool = False,
 ) -> np.ndarray:
     """Return one representative ``(x_pixel, y_pixel)`` per detected column."""
     if tolerance <= 0:
         raise ValueError("tolerance must be positive")
     height, width = image_rgb.shape[:2]
     left, top, right, bottom = _normalise_roi(roi, width, height)
-    target = np.asarray(color if color is not None else estimate_curve_color(image_rgb), dtype=np.float32)
-    if target.shape != (3,):
-        raise ValueError("color must contain three RGB values")
-    crop = image_rgb[top : bottom + 1, left : right + 1].astype(np.float32)
-    distance = np.sqrt(np.sum((crop - target) ** 2, axis=2))
+    target = color if color is not None else estimate_curve_color(image_rgb)
+    crop = image_rgb[top : bottom + 1, left : right + 1]
+    distance = color_distance_map(crop, target, color_space=color_space)
     mask = distance <= float(tolerance)
+
     points: list[tuple[float, float]] = []
+    prev_y: float | None = None
+    max_jump = max(12.0, mask.shape[0] * 0.18)
+
     for x_index in range(mask.shape[1]):
         ys = np.flatnonzero(mask[:, x_index])
-        if ys.size >= min_matches_per_column:
-            points.append((left + x_index, top + float(np.median(ys))))
+        if ys.size < min_matches_per_column:
+            continue
+        if not track_continuity or prev_y is None:
+            # Group vertical runs and pick the tightest/largest cluster if spread is wide
+            y_val = float(np.median(ys))
+            if track_continuity and ys[-1] - ys[0] > 10:
+                splits = np.where(np.diff(ys) > 3)[0] + 1
+                clusters = np.split(ys, splits)
+                best = max(clusters, key=lambda c: c.size)
+                y_val = float(np.median(best))
+        else:
+            splits = np.where(np.diff(ys) > 3)[0] + 1
+            clusters = np.split(ys, splits)
+            medians = [float(np.median(c)) for c in clusters]
+            best_y = min(medians, key=lambda m: abs(m - prev_y))
+            if abs(best_y - prev_y) > max_jump and len(points) >= 3:
+                continue
+            y_val = best_y
+        prev_y = y_val
+        points.append((left + x_index, top + y_val))
+
     if not points:
         return np.empty((0, 2), dtype=np.float64)
     return np.asarray(points, dtype=np.float64)
@@ -169,9 +475,18 @@ def extract_curve_points(
     tolerance: float = 70,
     roi: Sequence[float] | None = None,
     samples: int | None = 200,
+    color_space: str = "rgb",
+    track_continuity: bool = False,
 ) -> list[dict[str, float]]:
     """Extract curve pixels, optionally resample, and return X/Y data rows."""
-    pixels = extract_curve_pixels(image_rgb, color=color, tolerance=tolerance, roi=roi)
+    pixels = extract_curve_pixels(
+        image_rgb,
+        color=color,
+        tolerance=tolerance,
+        roi=roi,
+        color_space=color_space,
+        track_continuity=track_continuity,
+    )
     if pixels.size == 0:
         return []
     pixels = pixels[np.argsort(pixels[:, 0])]
@@ -194,7 +509,30 @@ def write_points_csv(points: Iterable[dict[str, float]], output_path: str | Path
     return path
 
 
-def write_points_json(points: Iterable[dict[str, float]], output_path: str | Path) -> Path:
+def write_records_csv(
+    records: Sequence[dict[str, Any]],
+    output_path: str | Path,
+    fieldnames: Sequence[str] | None = None,
+) -> Path:
+    """Write arbitrary tabular extraction records (curves, bars, scatters, tables) to CSV."""
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = list(records)
+    if fieldnames is None:
+        keys: list[str] = []
+        for row in rows:
+            for k in row.keys():
+                if k not in keys:
+                    keys.append(k)
+        fieldnames = keys or ["x", "y"]
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(fieldnames), extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def write_points_json(points: Iterable[dict[str, Any]], output_path: str | Path) -> Path:
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(list(points), ensure_ascii=False, indent=2), encoding="utf-8")

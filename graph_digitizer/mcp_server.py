@@ -1,7 +1,10 @@
-"""Local MCP server exposing graph digitization tools to Codex.
+"""Local MCP server exposing PDF & image graph digitization tools for native-vision agents.
 
 Run with ``python -m graph_digitizer.mcp_server`` from the project directory.
-The server uses stdio transport so a desktop MCP client can launch it locally.
+Uses stdio transport so Codex, Claude Code, Antigravity, or other MCP clients can
+extract publication-grade data from scientific PDFs and chart images using native
+multimodal vision + deterministic pixel/vector math (without external GetData or
+WebPlotDigitizer apps).
 """
 
 from __future__ import annotations
@@ -11,12 +14,25 @@ from typing import Any
 
 from .core import (
     AxisCalibration,
+    detect_plot_box,
+    detect_plot_palette,
     estimate_curve_color,
     extract_curve_points,
     load_image_rgb,
     write_points_csv,
     write_points_json,
+    write_records_csv,
 )
+from .extractors import (
+    crop_region_zoom,
+    digitize_pixel_points,
+    extract_bar_chart,
+    extract_multi_curves,
+    extract_scatter_points,
+    prepare_calibration_view,
+    render_verification_overlay,
+)
+from .pdf_extract import crop_pdf_region, extract_pdf_vector_plot, inspect_pdf_figures
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -27,16 +43,25 @@ except ModuleNotFoundError:  # pragma: no cover - exercised in a missing-depende
 if FastMCP is not None:
     mcp = FastMCP("graph-value-digitizer")
 
+    # ------------------------------------------------------------------
+    # Backward-compatible V0.1 tools
+    # ------------------------------------------------------------------
+
     @mcp.tool()
     def image_info(image_path: str) -> dict[str, Any]:
-        """Return image dimensions and an estimated foreground curve color."""
+        """Return image dimensions, auto-detected plot box, estimated color, and dominant palette."""
         image = load_image_rgb(image_path)
         height, width = image.shape[:2]
+        box_info = detect_plot_box(image)
+        palette = detect_plot_palette(image, roi=box_info["plot_box"], max_colors=8)
         return {
             "image_path": str(Path(image_path).resolve()),
             "width": width,
             "height": height,
             "estimated_curve_color_rgb": list(estimate_curve_color(image)),
+            "suggested_plot_box": box_info["plot_box"],
+            "plot_box_confidence": box_info["confidence"],
+            "palette": palette,
         }
 
     @mcp.tool()
@@ -48,12 +73,14 @@ if FastMCP is not None:
         samples: int = 200,
         roi: list[float] | None = None,
         output_csv: str | None = None,
+        verify_image: str | None = None,
     ) -> dict[str, Any]:
-        """Extract a colored curve from a calibrated 2-D graph.
+        """Extract a single colored curve from a calibrated 2-D graph (V0.1 compatible).
 
-        ``calibration`` must contain x_pixel_min, x_pixel_max, y_pixel_top,
-        y_pixel_bottom, x_data_min, x_data_max, y_data_min, y_data_max and
-        optional x_scale/y_scale values (linear or log). ``color`` is RGB.
+        ``calibration`` accepts either the classic 4-edge dict (x_pixel_min,
+        x_pixel_max, y_pixel_top, y_pixel_bottom, x_data_min, x_data_max,
+        y_data_min, y_data_max) or 2-tick-per-axis pairs (``x_ticks``, ``y_ticks``),
+        with optional linear/log ``x_scale`` and ``y_scale``.
         """
         image = load_image_rgb(image_path)
         axis = AxisCalibration.from_dict(calibration)
@@ -74,19 +101,262 @@ if FastMCP is not None:
         }
         if output_csv:
             result["output_csv"] = str(write_points_csv(points, output_csv).resolve())
+        if verify_image:
+            result["verify_image"] = str(
+                render_verification_overlay(image, axis, verify_image, curves=points).resolve()
+            )
         return result
 
     @mcp.tool()
-    def export_graph_data(points: list[dict[str, float]], output_path: str, format: str = "csv") -> dict[str, str]:
-        """Write previously extracted points to CSV or JSON."""
-        normalized = [{"x": float(point["x"]), "y": float(point["y"])} for point in points]
+    def export_graph_data(
+        points: list[dict[str, Any]], output_path: str, format: str = "csv"
+    ) -> dict[str, str]:
+        """Write previously extracted data rows (curves, bars, scatters, or tables) to CSV or JSON."""
         if format.lower() == "csv":
-            path = write_points_csv(normalized, output_path)
+            if points and set(points[0].keys()) == {"x", "y"}:
+                normalized = [{"x": float(point["x"]), "y": float(point["y"])} for point in points]
+                path = write_points_csv(normalized, output_path)
+            else:
+                path = write_records_csv(points, output_path)
         elif format.lower() == "json":
-            path = write_points_json(normalized, output_path)
+            path = write_points_json(points, output_path)
         else:
             raise ValueError("format must be csv or json")
-        return {"output_path": str(path.resolve()), "format": format.lower(), "point_count": str(len(normalized))}
+        return {
+            "output_path": str(path.resolve()),
+            "format": format.lower(),
+            "point_count": str(len(points)),
+        }
+
+    # ------------------------------------------------------------------
+    # V0.2 PDF paper discovery & vector fast-path tools
+    # ------------------------------------------------------------------
+
+    @mcp.tool()
+    def pdf_inspect_figures(
+        pdf_path: str,
+        output_dir: str,
+        pages: list[int] | None = None,
+        dpi: int = 300,
+        extract_tables: bool = True,
+    ) -> dict[str, Any]:
+        """Scan a scientific PDF for figures, captions, vector plots, and native tables.
+
+        Saves high-DPI figure PNG crops, 150-DPI page previews, and extracted table CSVs
+        so a native-vision agent can pick only the useful figures and tables to digitize.
+        """
+        return inspect_pdf_figures(
+            pdf_path=pdf_path,
+            output_dir=output_dir,
+            pages=pages,
+            dpi=dpi,
+            extract_tables=extract_tables,
+        )
+
+    @mcp.tool()
+    def pdf_crop_panel(
+        pdf_path: str,
+        page_number: int,
+        rect: list[float],
+        output_path: str,
+        normalized: bool = True,
+        dpi: int = 350,
+        make_calibration_view: bool = True,
+    ) -> dict[str, Any]:
+        """Render a high-DPI crop of a single figure panel directly from PDF vector graphics.
+
+        When ``make_calibration_view=True``, also outputs ``*_calib.png`` with a pixel
+        coordinate ruler, suggested plot box, and RGB color palette for native agent vision.
+        """
+        return crop_pdf_region(
+            pdf_path=pdf_path,
+            page_number=page_number,
+            rect=rect,
+            output_path=output_path,
+            normalized=normalized,
+            dpi=dpi,
+            make_calibration_view=make_calibration_view,
+        )
+
+    @mcp.tool()
+    def pdf_extract_vector_plot(
+        pdf_path: str,
+        page_number: int,
+        rect_norm: list[float] | None = None,
+        output_csv: str | None = None,
+        verify_image: str | None = None,
+        dpi: int = 250,
+    ) -> dict[str, Any]:
+        """Extract exact curve or bar+error-bar data directly from PDF vector paths and tick text.
+
+        Validates linear tick calibration with R^2 >= 0.995. Returns ``success=False`` cleanly
+        on scanned/raster plots so the agent can switch to visual calibration without guessing.
+        """
+        return extract_pdf_vector_plot(
+            pdf_path=pdf_path,
+            page_number=page_number,
+            rect_norm=rect_norm,
+            output_csv=output_csv,
+            verify_image=verify_image,
+            dpi=dpi,
+        )
+
+    # ------------------------------------------------------------------
+    # V0.2 Agent-vision calibration & multi-chart extraction tools
+    # ------------------------------------------------------------------
+
+    @mcp.tool()
+    def chart_calibration_view(
+        image_path: str,
+        output_path: str,
+        grid_step: int | None = None,
+        roi: list[float] | None = None,
+    ) -> dict[str, Any]:
+        """Generate an annotated pixel-ruler + palette reference image for native-vision calibration."""
+        return prepare_calibration_view(
+            image_path=image_path,
+            output_path=output_path,
+            grid_step=grid_step,
+            roi=roi,
+        )
+
+    @mcp.tool()
+    def chart_zoom_region(
+        image_path: str,
+        box: list[float],
+        output_path: str,
+        scale: int = 4,
+        grid_step: int = 10,
+    ) -> dict[str, Any]:
+        """Render a 4x pixel magnifier with absolute coordinates for ±0.5 px tick/point reading."""
+        return crop_region_zoom(
+            image_path=image_path,
+            box=box,
+            output_path=output_path,
+            scale=scale,
+            grid_step=grid_step,
+        )
+
+    @mcp.tool()
+    def extract_chart_series(
+        image_path: str,
+        chart_type: str,
+        calibration: dict[str, Any],
+        series_list: list[dict[str, Any]],
+        roi: list[float] | None = None,
+        samples: int = 100,
+        color_space: str = "lab",
+        orientation: str = "vertical",
+        baseline_data: float = 0.0,
+        detect_error_bars: bool = True,
+        category_labels: list[str] | None = None,
+        output_csv: str | None = None,
+        verify_image: str | None = None,
+    ) -> dict[str, Any]:
+        """Unified multi-chart extractor for ``curve``, ``bar``, or ``scatter`` plots + visual QA overlay.
+
+        ``series_list`` items have ``{"name": "...", "color": [R, G, B], "tolerance": 22}``.
+        Always pass ``verify_image`` so the agent can visually verify fit accuracy on original pixels.
+        """
+        image = load_image_rgb(image_path)
+        axis = AxisCalibration.from_dict(calibration)
+        ctype = chart_type.strip().lower()
+
+        curves = bars = scatters = None
+        if ctype == "curve":
+            records = extract_multi_curves(
+                image,
+                axis,
+                series_list=series_list,
+                roi=roi,
+                samples=samples,
+                color_space=color_space,
+                track_continuity=True,
+            )
+            curves = records
+        elif ctype == "bar":
+            records = extract_bar_chart(
+                image,
+                axis,
+                series_list=series_list,
+                orientation=orientation,
+                baseline_data=baseline_data,
+                detect_error_bars=detect_error_bars,
+                roi=roi,
+                color_space=color_space,
+                category_labels=category_labels,
+            )
+            bars = records
+        elif ctype == "scatter":
+            records = extract_scatter_points(
+                image,
+                axis,
+                series_list=series_list,
+                roi=roi,
+                color_space=color_space,
+                detect_error_bars=detect_error_bars,
+            )
+            scatters = records
+        else:
+            raise ValueError("chart_type must be 'curve', 'bar', or 'scatter'")
+
+        out_csv_str: str | None = None
+        if output_csv:
+            export_rows = [
+                {k: v for k, v in r.items() if k not in {"bar_box", "err_top_pixel", "err_bottom_pixel"}}
+                for r in records
+            ]
+            out_csv_str = str(write_records_csv(export_rows, output_csv).resolve())
+
+        verify_str: str | None = None
+        if verify_image:
+            verify_str = str(
+                render_verification_overlay(
+                    image, axis, verify_image, curves=curves, bars=bars, scatters=scatters
+                ).resolve()
+            )
+
+        return {
+            "image_path": str(Path(image_path).resolve()),
+            "chart_type": ctype,
+            "calibration": axis.to_dict(),
+            "record_count": len(records),
+            "records": records,
+            "output_csv": out_csv_str,
+            "verify_image": verify_str,
+        }
+
+    @mcp.tool()
+    def digitize_agent_points(
+        image_path: str,
+        calibration: dict[str, Any],
+        pixel_points: list[dict[str, Any]],
+        output_csv: str | None = None,
+        verify_image: str | None = None,
+    ) -> dict[str, Any]:
+        """Convert agent-read pixel coordinates directly into calibrated X/Y data + visual overlay.
+
+        Ideal for box plots, monochrome overlapping symbols, or complex annotated panels where
+        the agent's native vision reads pixel coordinates from ``chart_calibration_view`` /
+        ``chart_zoom_region``.
+        """
+        image = load_image_rgb(image_path)
+        axis = AxisCalibration.from_dict(calibration)
+        records = digitize_pixel_points(pixel_points, axis)
+        out_csv_str = str(write_records_csv(records, output_csv).resolve()) if output_csv else None
+        verify_str = (
+            str(render_verification_overlay(image, axis, verify_image, pixel_points=records).resolve())
+            if verify_image
+            else None
+        )
+        return {
+            "image_path": str(Path(image_path).resolve()),
+            "calibration": axis.to_dict(),
+            "record_count": len(records),
+            "records": records,
+            "output_csv": out_csv_str,
+            "verify_image": verify_str,
+        }
 
 
 def main() -> None:
