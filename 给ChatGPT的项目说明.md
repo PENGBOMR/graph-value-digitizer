@@ -44,7 +44,7 @@ cd <你的仓库目录>\graph-value-digitizer
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-python -m pip install -e . --no-deps --no-build-isolation
+python -m pip install -e . --no-deps
 ```
 
 常用命令示例：
