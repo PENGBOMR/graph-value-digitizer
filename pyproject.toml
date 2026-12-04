@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "graph-value-digitizer"
 version = "0.2.0"
 description = "PDF and 2-D chart value digitizer for native-vision AI agents (MCP + CLI + GUI)"
+license = {text = "MIT"}
 requires-python = ">=3.11"
 dependencies = [
   "numpy>=2.0",

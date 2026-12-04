@@ -120,3 +120,10 @@ python run_gui.py
 ```powershell
 python -m pytest -v
 ```
+
+---
+
+## 开源协议与第三方依赖声明
+
+- 本仓库自身源代码采用 [MIT License](./LICENSE) 发布。
+- 运行时依赖中的第三方库遵循各自原有协议：其中 `PyMuPDF`（`pymupdf`）采用 AGPL-3.0（亦提供商业授权），`PySide6` 采用 LGPL-3.0。若将本项目与 `PyMuPDF` 一并打包分发或对外提供网络服务，整体分发受 AGPL-3.0 条款约束，请按需遵守或替换该 PDF 依赖。
