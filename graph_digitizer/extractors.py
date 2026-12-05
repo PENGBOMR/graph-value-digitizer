@@ -12,6 +12,7 @@ native multimodal agents:
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -25,6 +26,7 @@ from .core import (
     color_distance_map,
     detect_plot_box,
     detect_plot_palette,
+    estimate_curve_color,
     extract_curve_points,
     load_image_rgb,
     save_image_rgb,
@@ -206,6 +208,169 @@ def crop_region_zoom(
     }
 
 
+def _normalise_exclude_boxes(
+    exclude_boxes: Sequence[Sequence[float]] | None,
+    width: int,
+    height: int,
+) -> list[tuple[int, int, int, int]]:
+    """Normalise exclusion rectangles ``[[left, top, right, bottom], ...]`` to clipped image coords."""
+    if not exclude_boxes:
+        return []
+    out: list[tuple[int, int, int, int]] = []
+    for box in exclude_boxes:
+        if len(box) != 4:
+            raise ValueError("Each exclude_box must be [left, top, right, bottom]")
+        x0, y0, x1, y1 = [int(round(float(v))) for v in box]
+        x0, x1 = sorted((x0, x1))
+        y0, y1 = sorted((y0, y1))
+        if x1 < 0 or y1 < 0 or x0 >= width or y0 >= height:
+            continue
+        out.append((max(0, x0), max(0, y0), min(width - 1, x1), min(height - 1, y1)))
+    return out
+
+
+def _build_exclusion_mask(
+    height: int,
+    width: int,
+    exclude_boxes: Sequence[Sequence[float]] | None,
+) -> np.ndarray | None:
+    """Return a boolean ``(height, width)`` mask that is True inside excluded regions."""
+    boxes = _normalise_exclude_boxes(exclude_boxes, width, height)
+    if not boxes:
+        return None
+    mask = np.zeros((height, width), dtype=bool)
+    for x0, y0, x1, y1 in boxes:
+        mask[y0 : y1 + 1, x0 : x1 + 1] = True
+    return mask
+
+
+def _estimate_plot_background_rgb(crop_rgb: np.ndarray) -> np.ndarray:
+    """Estimate dominant neutral plot background color (typically white or light ggplot gray)."""
+    pixels = crop_rgb.reshape(-1, 3).astype(np.int16)
+    if pixels.shape[0] == 0:
+        return np.array([255.0, 255.0, 255.0], dtype=np.float32)
+    spread = pixels.max(axis=1) - pixels.min(axis=1)
+    neutral = pixels[spread <= 24]
+    if neutral.shape[0] < max(16, int(pixels.shape[0] * 0.05)):
+        return np.array([255.0, 255.0, 255.0], dtype=np.float32)
+    quant = (neutral // 8) * 8
+    uniq, counts = np.unique(quant, axis=0, return_counts=True)
+    best_bin = uniq[int(np.argmax(counts))]
+    near = neutral[np.all(np.abs(neutral - best_bin) <= 8, axis=1)]
+    rep = np.median(near, axis=0) if near.size else best_bin
+    return rep.astype(np.float32)
+
+
+def _is_achromatic(rgb: Sequence[float], spread_thresh: float = 28.0) -> bool:
+    vals = [float(v) for v in rgb]
+    return (max(vals) - min(vals)) <= spread_thresh
+
+
+def _is_near_white(rgb: Sequence[float]) -> bool:
+    vals = [float(v) for v in rgb]
+    return min(vals) >= 225.0 and (max(vals) - min(vals)) <= 25.0
+
+
+def _color_pair_distance(
+    rgb_a: Sequence[float],
+    rgb_b: Sequence[float],
+    color_space: str = "lab",
+) -> float:
+    patch = np.clip(np.asarray(rgb_a, dtype=np.float32), 0, 255).astype(np.uint8).reshape(1, 1, 3)
+    target = [int(round(float(v))) for v in rgb_b]
+    return float(color_distance_map(patch, target, color_space=color_space)[0, 0])
+
+
+def _is_near_background(rgb: Sequence[float], bg_rgb: np.ndarray) -> bool:
+    if float(np.mean(bg_rgb)) >= 220.0 and _is_near_white(rgb):
+        return True
+    return _color_pair_distance(rgb, bg_rgb.tolist(), color_space="lab") <= 10.0
+
+
+def _background_shield_mask(
+    crop_rgb: np.ndarray,
+    dist_target: np.ndarray,
+    target_rgb: Sequence[float],
+    bg_rgb: np.ndarray,
+    color_space: str,
+) -> np.ndarray:
+    """Return boolean mask of pixels that must be rejected because they belong to plot background."""
+    target_bg_d = _color_pair_distance(target_rgb, bg_rgb.tolist(), color_space=color_space)
+    if target_bg_d <= 5.0:
+        return np.zeros(crop_rgb.shape[:2], dtype=bool)
+    bg_dist = color_distance_map(crop_rgb, [int(round(float(v))) for v in bg_rgb], color_space=color_space)
+    min_bg_cap = 10.0 if color_space.lower() == "lab" else 25.0
+    bg_thresh = min(min_bg_cap, target_bg_d * 0.55)
+    return (bg_dist < dist_target) & (bg_dist <= max(bg_thresh, min(min_bg_cap * 0.8, target_bg_d * 0.45)))
+
+
+def _extract_curve_points_masked(
+    image_rgb: np.ndarray,
+    calibration: AxisCalibration,
+    color: Sequence[int] | None,
+    tolerance: float,
+    roi: Sequence[float] | None,
+    samples: int | None,
+    color_space: str,
+    track_continuity: bool,
+    excluded_full: np.ndarray,
+) -> list[dict[str, float]]:
+    """Extract curve points while ignoring pixels inside ``excluded_full``."""
+    if tolerance <= 0:
+        raise ValueError("tolerance must be positive")
+    height, width = image_rgb.shape[:2]
+    left, top, right, bottom = _normalise_roi(roi, width, height)
+    target = color if color is not None else estimate_curve_color(image_rgb)
+    crop = image_rgb[top : bottom + 1, left : right + 1]
+    excluded_crop = excluded_full[top : bottom + 1, left : right + 1]
+    distance = color_distance_map(crop, target, color_space=color_space)
+    mask = (distance <= float(tolerance)) & (~excluded_crop)
+
+    points: list[tuple[float, float]] = []
+    prev_y: float | None = None
+    prev_x_idx: int | None = None
+    base_jump = max(12.0, mask.shape[0] * 0.18)
+
+    for x_index in range(mask.shape[1]):
+        ys = np.flatnonzero(mask[:, x_index])
+        if ys.size < 1:
+            continue
+        if not track_continuity or prev_y is None:
+            y_val = float(np.median(ys))
+            if track_continuity and ys[-1] - ys[0] > 10:
+                splits = np.where(np.diff(ys) > 3)[0] + 1
+                clusters = np.split(ys, splits)
+                best = max(clusters, key=lambda c: c.size)
+                y_val = float(np.median(best))
+        else:
+            splits = np.where(np.diff(ys) > 3)[0] + 1
+            clusters = np.split(ys, splits)
+            medians = [float(np.median(c)) for c in clusters]
+            best_y = min(medians, key=lambda m: abs(m - prev_y))
+            gap_cols = (x_index - prev_x_idx) if prev_x_idx is not None else 1
+            max_jump = base_jump * min(2.5, 1.0 + max(0, gap_cols - 10) / 30.0)
+            if abs(best_y - prev_y) > max_jump and len(points) >= 3:
+                continue
+            y_val = best_y
+        prev_y = y_val
+        prev_x_idx = x_index
+        points.append((left + x_index, top + y_val))
+
+    if not points:
+        return []
+    arr = np.asarray(points, dtype=np.float64)
+    arr = arr[np.argsort(arr[:, 0])]
+    if samples is not None:
+        if samples < 2:
+            raise ValueError("samples must be at least 2")
+        if arr.shape[0] >= 2:
+            x_values = np.linspace(arr[0, 0], arr[-1, 0], int(samples))
+            y_values = np.interp(x_values, arr[:, 0], arr[:, 1])
+            arr = np.column_stack((x_values, y_values))
+    x_data, y_data = calibration.pixel_to_data(arr[:, 0], arr[:, 1])
+    return [{"x": float(x), "y": float(y)} for x, y in zip(x_data, y_data)]
+
+
 def extract_multi_curves(
     image_rgb: np.ndarray,
     calibration: AxisCalibration,
@@ -214,6 +379,7 @@ def extract_multi_curves(
     samples: int | None = 100,
     color_space: str = "lab",
     track_continuity: bool = True,
+    exclude_boxes: Sequence[Sequence[float]] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract one or multiple named curve series into tidy long-format rows."""
     height, width = image_rgb.shape[:2]
@@ -223,24 +389,221 @@ def extract_multi_curves(
     if r - l > 12 and b - t > 12:
         eff_roi = [l + 2, t + 2, r - 2, b - 2]
 
+    excluded_full = _build_exclusion_mask(height, width, exclude_boxes)
+
     records: list[dict[str, Any]] = []
     for idx, spec in enumerate(series_list, 1):
         name = str(spec.get("name", f"series_{idx}"))
         color = spec.get("color")
         default_tol = 22.0 if color_space.lower() == "lab" else 65.0
         tol = float(spec.get("tolerance", default_tol))
-        pts = extract_curve_points(
-            image_rgb,
-            calibration,
-            color=color,
-            tolerance=tol,
-            roi=eff_roi,
-            samples=samples,
-            color_space=color_space,
-            track_continuity=track_continuity,
-        )
+        if excluded_full is None:
+            pts = extract_curve_points(
+                image_rgb,
+                calibration,
+                color=color,
+                tolerance=tol,
+                roi=eff_roi,
+                samples=samples,
+                color_space=color_space,
+                track_continuity=track_continuity,
+            )
+        else:
+            pts = _extract_curve_points_masked(
+                image_rgb,
+                calibration,
+                color=color,
+                tolerance=tol,
+                roi=eff_roi,
+                samples=samples,
+                color_space=color_space,
+                track_continuity=track_continuity,
+                excluded_full=excluded_full,
+            )
         for pt in pts:
             records.append({"series": name, "x": pt["x"], "y": pt["y"]})
+    return records
+
+
+def extract_curve_band(
+    image_rgb: np.ndarray,
+    calibration: AxisCalibration,
+    series_list: Sequence[dict[str, Any]],
+    roi: Sequence[float] | None = None,
+    samples: int | None = 100,
+    color_space: str = "lab",
+    track_continuity: bool = True,
+    exclude_boxes: Sequence[Sequence[float]] | None = None,
+    min_band_height: int = 2,
+) -> list[dict[str, Any]]:
+    """Extract shaded confidence/SD/CI ribbons as ``(series, x, y_low, y_mid, y_high)``.
+
+    Each item in ``series_list`` accepts ``{"name": "...", "color": [R, G, B]}`` for the
+    shaded ribbon fill, plus optional ``"tolerance"``, ``"line_color"`` (central trend curve
+    RGB if present), ``"line_tolerance"``, and ``"max_internal_gap"`` (default 12 px, bridging
+    gridlines or a central line splitting the shaded band).
+    """
+    height, width = image_rgb.shape[:2]
+    eff_roi = list(roi) if roi is not None else calibration.plot_box()
+    left, top, right, bottom = _normalise_roi(eff_roi, width, height)
+    if right - left > 12 and bottom - top > 12:
+        left, top, right, bottom = left + 2, top + 2, right - 2, bottom - 2
+
+    crop = image_rgb[top : bottom + 1, left : right + 1]
+    bg_rgb = _estimate_plot_background_rgb(crop)
+    excluded_full = _build_exclusion_mask(height, width, exclude_boxes)
+    excluded_crop = excluded_full[top : bottom + 1, left : right + 1] if excluded_full is not None else None
+
+    records: list[dict[str, Any]] = []
+    for idx, spec in enumerate(series_list, 1):
+        name = str(spec.get("name", f"ribbon_{idx}"))
+        color = spec["color"]
+        target_bg_d = _color_pair_distance(color, bg_rgb.tolist(), color_space=color_space)
+        base_default_tol = 22.0 if color_space.lower() == "lab" else 65.0
+        if "tolerance" in spec and spec["tolerance"] is not None:
+            tol = float(spec["tolerance"])
+        else:
+            # Cap pastel/light ribbon tolerance so white plot background is not captured
+            tol = min(base_default_tol, max(8.0 if color_space.lower() == "lab" else 22.0, target_bg_d * 0.78))
+
+        dist = color_distance_map(crop, color, color_space=color_space)
+        band_mask = dist <= tol
+        band_mask &= ~_background_shield_mask(crop, dist, color, bg_rgb, color_space)
+        if excluded_crop is not None:
+            band_mask &= ~excluded_crop
+
+        # Drop isolated tiny specks before tracking columns
+        band_u8 = band_mask.astype(np.uint8) * 255
+        n_lbl, lbl_img, stats, _ = cv2.connectedComponentsWithStats(band_u8, connectivity=8)
+        min_comp_area = max(6, int(min_band_height) * 2)
+        clean_band = np.zeros_like(band_mask)
+        for lbl in range(1, n_lbl):
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            if area >= min_comp_area or bw >= 4:
+                clean_band |= lbl_img == lbl
+
+        line_color = spec.get("line_color")
+        line_mask: np.ndarray | None = None
+        if line_color is not None:
+            line_tol = float(spec.get("line_tolerance", 20.0 if color_space.lower() == "lab" else 55.0))
+            ldist = color_distance_map(crop, line_color, color_space=color_space)
+            line_mask = ldist <= line_tol
+            if excluded_crop is not None:
+                line_mask &= ~excluded_crop
+            combined = clean_band | line_mask
+        else:
+            combined = clean_band
+
+        max_internal_gap = int(spec.get("max_internal_gap", 12))
+        col_rows: list[tuple[float, float, float, float]] = []
+        prev_top: float | None = None
+        prev_bot: float | None = None
+        prev_x_idx: int | None = None
+        base_jump = max(14.0, combined.shape[0] * 0.14)
+        hard_jump_cap = max(24.0, combined.shape[0] * 0.25)
+
+        for x_index in range(combined.shape[1]):
+            ys = np.flatnonzero(combined[:, x_index])
+            if ys.size < 1:
+                continue
+            splits = np.where(np.diff(ys) > max_internal_gap)[0] + 1
+            clusters = np.split(ys, splits)
+            valid_clusters = [
+                c
+                for c in clusters
+                if bool(clean_band[c, x_index].any())
+                and (int(c[-1]) - int(c[0]) + 1) >= min_band_height
+            ]
+            if not valid_clusters:
+                continue
+
+            if not track_continuity or prev_top is None or prev_bot is None:
+                if line_mask is not None:
+                    line_backed = [
+                        c
+                        for c in valid_clusters
+                        if bool(line_mask[max(0, int(c[0]) - 3) : min(combined.shape[0], int(c[-1]) + 4), x_index].any())
+                    ]
+                    pool = line_backed or valid_clusters
+                else:
+                    pool = valid_clusters
+                chosen = max(pool, key=lambda c: (int(c[-1]) - int(c[0]), c.size))
+            else:
+                prev_mid = 0.5 * (prev_top + prev_bot)
+                chosen = min(
+                    valid_clusters,
+                    key=lambda c: abs(0.5 * (float(c[0]) + float(c[-1])) - prev_mid),
+                )
+                chosen_mid = 0.5 * (float(chosen[0]) + float(chosen[-1]))
+                gap_cols = (x_index - prev_x_idx) if prev_x_idx is not None else 1
+                max_jump = min(hard_jump_cap, base_jump * min(1.8, 1.0 + max(0, gap_cols - 10) / 40.0))
+                overlaps = not (float(chosen[-1]) < prev_top - 6 or float(chosen[0]) > prev_bot + 6)
+                if not overlaps and abs(chosen_mid - prev_mid) > max_jump and len(col_rows) >= 3:
+                    continue
+                if line_mask is not None and not overlaps and len(col_rows) >= 3:
+                    has_line = bool(
+                        line_mask[
+                            max(0, int(chosen[0]) - 4) : min(combined.shape[0], int(chosen[-1]) + 5),
+                            x_index,
+                        ].any()
+                    )
+                    if not has_line and abs(chosen_mid - prev_mid) > max(12.0, combined.shape[0] * 0.08):
+                        continue
+
+            y_top_rel = float(chosen[0])
+            y_bot_rel = float(chosen[-1])
+            if line_mask is not None:
+                ly_start = max(0, int(y_top_rel) - 3)
+                ly_end = min(combined.shape[0] - 1, int(y_bot_rel) + 3)
+                l_ys = np.flatnonzero(line_mask[ly_start : ly_end + 1, x_index])
+                if l_ys.size:
+                    y_mid_rel = float(np.median(l_ys + ly_start))
+                else:
+                    y_mid_rel = 0.5 * (y_top_rel + y_bot_rel)
+            else:
+                y_mid_rel = 0.5 * (y_top_rel + y_bot_rel)
+
+            prev_top = y_top_rel
+            prev_bot = y_bot_rel
+            prev_x_idx = x_index
+            col_rows.append((left + float(x_index), top + y_top_rel, top + y_mid_rel, top + y_bot_rel))
+
+        if not col_rows:
+            continue
+
+        arr = np.asarray(col_rows, dtype=np.float64)
+        arr = arr[np.argsort(arr[:, 0])]
+        xs_px = arr[:, 0]
+        yt_px = arr[:, 1]
+        ym_px = arr[:, 2]
+        yb_px = arr[:, 3]
+
+        if samples is not None:
+            if samples < 2:
+                raise ValueError("samples must be at least 2")
+            if arr.shape[0] >= 2:
+                target_x = np.linspace(xs_px[0], xs_px[-1], int(samples))
+                yt_px = np.interp(target_x, xs_px, yt_px)
+                ym_px = np.interp(target_x, xs_px, ym_px)
+                yb_px = np.interp(target_x, xs_px, yb_px)
+                xs_px = target_x
+
+        x_data, y_top_data = calibration.pixel_to_data(xs_px, yt_px)
+        _, y_mid_data = calibration.pixel_to_data(xs_px, ym_px)
+        _, y_bot_data = calibration.pixel_to_data(xs_px, yb_px)
+        for xv, ya, ym, yb in zip(x_data, y_top_data, y_mid_data, y_bot_data):
+            lo, hi = (float(ya), float(yb)) if float(ya) <= float(yb) else (float(yb), float(ya))
+            mid = float(np.clip(float(ym), lo, hi))
+            records.append(
+                {
+                    "series": name,
+                    "x": float(xv),
+                    "y_low": lo,
+                    "y_mid": mid,
+                    "y_high": hi,
+                }
+            )
     return records
 
 
@@ -254,6 +617,9 @@ def _detect_vertical_error_bar(
     tolerance: float = 85.0,
     search_half_width: int = 3,
     max_gap: int = 4,
+    excluded_mask: np.ndarray | None = None,
+    trace_up: bool = True,
+    trace_down: bool = True,
 ) -> tuple[float | None, float | None]:
     """Trace a vertical error bar upward and downward from ``(cx, anchor_y)``."""
     h, w = image_rgb.shape[:2]
@@ -261,48 +627,337 @@ def _detect_vertical_error_bar(
     x1 = min(w - 1, cx + search_half_width)
     y0 = max(0, top_limit)
     y1 = min(h - 1, bottom_limit)
+    if y1 < y0 or x1 < x0:
+        return (None, None)
     strip = image_rgb[y0 : y1 + 1, x0 : x1 + 1]
     dist = color_distance_map(strip, error_bar_color, color_space="rgb")
-    dark_row = (dist <= tolerance).any(axis=1)
+    matched = dist <= tolerance
+    if excluded_mask is not None:
+        excl_strip = excluded_mask[y0 : y1 + 1, x0 : x1 + 1]
+        matched &= ~excl_strip
+        row_excluded = excl_strip.all(axis=1)
+    else:
+        row_excluded = None
+    dark_row = matched.any(axis=1)
 
     rel_anchor = max(0, min(dark_row.size - 1, anchor_y - y0))
 
     # Trace upward from anchor
     top_hit: int | None = None
-    gap = 0
-    started = False
-    for r in range(rel_anchor, -1, -1):
-        if dark_row[r]:
-            top_hit = y0 + r
-            started = True
-            gap = 0
-        else:
-            gap += 1
-            # Allow a small gap right at the bar top edge before the stem starts
-            limit = max_gap if started else 6
-            if gap > limit:
+    if trace_up:
+        gap = 0
+        started = False
+        for r in range(rel_anchor, -1, -1):
+            if row_excluded is not None and row_excluded[r]:
                 break
+            if dark_row[r]:
+                top_hit = y0 + r
+                started = True
+                gap = 0
+            else:
+                gap += 1
+                limit = max_gap if started else 6
+                if gap > limit:
+                    break
 
     # Trace downward from anchor
     bot_hit: int | None = None
-    gap = 0
-    started = False
-    for r in range(rel_anchor, dark_row.size):
-        if dark_row[r]:
-            bot_hit = y0 + r
-            started = True
-            gap = 0
-        else:
-            gap += 1
-            limit = max_gap if started else 6
-            if gap > limit:
+    if trace_down:
+        gap = 0
+        started = False
+        for r in range(rel_anchor, dark_row.size):
+            if row_excluded is not None and row_excluded[r]:
                 break
+            if dark_row[r]:
+                bot_hit = y0 + r
+                started = True
+                gap = 0
+            else:
+                gap += 1
+                limit = max_gap if started else 6
+                if gap > limit:
+                    break
 
     if top_hit is not None and abs(top_hit - anchor_y) < 3:
         top_hit = None
     if bot_hit is not None and abs(bot_hit - anchor_y) < 3:
         bot_hit = None
     return (float(top_hit) if top_hit is not None else None, float(bot_hit) if bot_hit is not None else None)
+
+
+def _detect_horizontal_error_bar(
+    image_rgb: np.ndarray,
+    anchor_x: int,
+    cy: int,
+    left_limit: int,
+    right_limit: int,
+    error_bar_color: Sequence[int] = (0, 0, 0),
+    tolerance: float = 85.0,
+    search_half_width: int = 3,
+    max_gap: int = 4,
+    excluded_mask: np.ndarray | None = None,
+    trace_left: bool = True,
+    trace_right: bool = True,
+) -> tuple[float | None, float | None]:
+    """Trace a horizontal error bar leftward and rightward from ``(anchor_x, cy)``."""
+    h, w = image_rgb.shape[:2]
+    y0 = max(0, cy - search_half_width)
+    y1 = min(h - 1, cy + search_half_width)
+    x0 = max(0, left_limit)
+    x1 = min(w - 1, right_limit)
+    if x1 < x0 or y1 < y0:
+        return (None, None)
+    strip = image_rgb[y0 : y1 + 1, x0 : x1 + 1]
+    dist = color_distance_map(strip, error_bar_color, color_space="rgb")
+    matched = dist <= tolerance
+    if excluded_mask is not None:
+        excl_strip = excluded_mask[y0 : y1 + 1, x0 : x1 + 1]
+        matched &= ~excl_strip
+        col_excluded = excl_strip.all(axis=0)
+    else:
+        col_excluded = None
+    dark_col = matched.any(axis=0)
+
+    rel_anchor = max(0, min(dark_col.size - 1, anchor_x - x0))
+
+    left_hit: int | None = None
+    if trace_left:
+        gap = 0
+        started = False
+        for c in range(rel_anchor, -1, -1):
+            if col_excluded is not None and col_excluded[c]:
+                break
+            if dark_col[c]:
+                left_hit = x0 + c
+                started = True
+                gap = 0
+            else:
+                gap += 1
+                limit = max_gap if started else 6
+                if gap > limit:
+                    break
+
+    right_hit: int | None = None
+    if trace_right:
+        gap = 0
+        started = False
+        for c in range(rel_anchor, dark_col.size):
+            if col_excluded is not None and col_excluded[c]:
+                break
+            if dark_col[c]:
+                right_hit = x0 + c
+                started = True
+                gap = 0
+            else:
+                gap += 1
+                limit = max_gap if started else 6
+                if gap > limit:
+                    break
+
+    if left_hit is not None and abs(left_hit - anchor_x) < 3:
+        left_hit = None
+    if right_hit is not None and abs(right_hit - anchor_x) < 3:
+        right_hit = None
+    return (float(left_hit) if left_hit is not None else None, float(right_hit) if right_hit is not None else None)
+
+
+def _fill_small_holes(mask_u8: np.ndarray, max_hole_area: int, max_hole_dim: int) -> np.ndarray:
+    """Fill tiny enclosed background holes (e.g. polka-dot bar patterns) without touching adjacent bars."""
+    inv = (mask_u8 == 0).astype(np.uint8) * 255
+    n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=4)
+    h, w = mask_u8.shape[:2]
+    out = mask_u8.copy()
+    for lbl in range(1, n_lbl):
+        hx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        hy = int(stats[lbl, cv2.CC_STAT_TOP])
+        hw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        hh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        # Never fill exterior background touching crop boundary
+        if hx == 0 or hy == 0 or hx + hw >= w or hy + hh >= h:
+            continue
+        if area <= max_hole_area and hw <= max_hole_dim and hh <= max_hole_dim:
+            out[labels == lbl] = 255
+    return out
+
+
+def _extract_outlined_bars_for_series(
+    crop: np.ndarray,
+    left: int,
+    top: int,
+    base_x_px: float,
+    base_y_px: float,
+    orientation: str,
+    spec: dict[str, Any],
+    bg_rgb: np.ndarray,
+    color_space: str,
+    min_bar_width: int,
+    min_bar_height: int,
+    excluded_crop: np.ndarray | None,
+    require_baseline_anchor: bool = True,
+) -> list[tuple[int, int, int, int, float]]:
+    """Detect enclosed outlined bar rectangles via outline barrier + baseline-sealed flood-fill.
+
+    Returns list of ``(ax0, ay0, ax1, ay1, tip_pixel)`` in full-image pixel coordinates.
+    """
+    ch, cw = crop.shape[:2]
+    outline_color = spec.get("outline_color")
+    if outline_color is not None:
+        outline_tol = float(spec.get("outline_tolerance", 95.0))
+        barrier = (color_distance_map(crop, outline_color, color_space="rgb") <= outline_tol).astype(np.uint8) * 255
+    else:
+        bg_dist_rgb = color_distance_map(crop, [int(round(float(v))) for v in bg_rgb], color_space="rgb")
+        barrier = (bg_dist_rgb >= 95.0).astype(np.uint8) * 255
+
+    if excluded_crop is not None:
+        barrier[excluded_crop] = 0
+
+    # Seal 1-px antialiasing breaks at corners without collapsing narrow bar interiors
+    cross = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+    barrier = cv2.morphologyEx(barrier, cv2.MORPH_CLOSE, cross)
+
+    padded_barrier = np.zeros((ch + 2, cw + 2), dtype=np.uint8)
+    padded_barrier[1:-1, 1:-1] = barrier
+
+    # Explicitly seal the baseline inside the crop so bars resting on the axis are closed
+    if orientation == "vertical":
+        rel_by = max(0, min(ch - 1, int(round(base_y_px)) - top))
+        padded_barrier[1 + rel_by, 1:-1] = 255
+    else:
+        rel_bx = max(0, min(cw - 1, int(round(base_x_px)) - left))
+        padded_barrier[1:-1, 1 + rel_bx] = 255
+
+    flood = (padded_barrier == 0).astype(np.uint8) * 255
+    ff_mask = np.zeros((ch + 4, cw + 4), dtype=np.uint8)
+    cv2.floodFill(flood, ff_mask, (0, 0), 128)
+    enclosed = (flood[1:-1, 1:-1] == 255).astype(np.uint8) * 255
+
+    if excluded_crop is not None:
+        enclosed[excluded_crop] = 0
+
+    target_color = spec.get("color")
+    if "tolerance" in spec and spec["tolerance"] is not None:
+        tol = float(spec["tolerance"])
+    else:
+        if target_color is None or _is_achromatic(target_color):
+            tol = 10.0 if color_space.lower() == "lab" else 28.0
+        else:
+            tol = 22.0 if color_space.lower() == "lab" else 65.0
+
+    min_int_w = max(3, min_bar_width - 3)
+    min_int_h = max(2, min_bar_height - 2)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(enclosed, connectivity=4)
+
+    candidates: list[tuple[int, int, int, int, float]] = []
+    for lbl in range(1, num_labels):
+        bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        by = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+
+        if bw < min_int_w or bh < min_int_h:
+            continue
+        if orientation == "vertical" and bw > cw * 0.55:
+            continue
+        if orientation == "horizontal" and bh > ch * 0.55:
+            continue
+        fill_ratio = area / max(1, bw * bh)
+        if fill_ratio < 0.55:
+            continue
+
+        # Check interior color against target color (when specified)
+        if target_color is not None:
+            comp_mask = (labels[by : by + bh, bx : bx + bw] == lbl).astype(np.uint8)
+            if bw >= 5 and bh >= 5:
+                eroded = cv2.erode(comp_mask, np.ones((3, 3), dtype=np.uint8))
+                if eroded.any():
+                    comp_mask = eroded
+            interior_px = crop[by : by + bh, bx : bx + bw][comp_mask > 0]
+            if interior_px.size == 0:
+                continue
+            med_rgb = np.median(interior_px, axis=0)
+            d_target = _color_pair_distance(med_rgb.tolist(), target_color, color_space=color_space)
+            # On slightly off-white scanned paper, white target [255,255,255] also matches paper bg
+            if _is_near_white(target_color) and _is_near_white(bg_rgb.tolist()):
+                d_bg = _color_pair_distance(med_rgb.tolist(), bg_rgb.tolist(), color_space=color_space)
+                d_match = min(d_target, d_bg)
+            else:
+                d_match = d_target
+            if d_match > tol:
+                continue
+
+        # Snap outer box edges by stepping across the full-width bar border (ignoring narrow stems)
+        max_border_step = min(12, max(5, int(round(max(cw, ch) * 0.015))))
+        top_outer = by
+        for step in range(1, max_border_step + 1):
+            yy = by - step
+            if yy < 0:
+                break
+            if float((barrier[yy, bx : bx + bw] > 0).mean()) >= 0.55:
+                top_outer = yy
+            else:
+                break
+
+        bot_outer = by + bh - 1
+        for step in range(1, max_border_step + 1):
+            yy = (by + bh - 1) + step
+            if yy >= ch:
+                break
+            if float((barrier[yy, bx : bx + bw] > 0).mean()) >= 0.55:
+                bot_outer = yy
+            else:
+                break
+
+        left_outer = bx
+        for step in range(1, max_border_step + 1):
+            xx = bx - step
+            if xx < 0:
+                break
+            if float((barrier[by : by + bh, xx] > 0).mean()) >= 0.55:
+                left_outer = xx
+            else:
+                break
+
+        right_outer = bx + bw - 1
+        for step in range(1, max_border_step + 1):
+            xx = (bx + bw - 1) + step
+            if xx >= cw:
+                break
+            if float((barrier[by : by + bh, xx] > 0).mean()) >= 0.55:
+                right_outer = xx
+            else:
+                break
+
+        ax0, ay0 = left + left_outer, top + top_outer
+        ax1, ay1 = left + right_outer, top + bot_outer
+
+        # Baseline anchor filter rejects floating legend boxes, text enclosures, and markers
+        if orientation == "vertical":
+            anchor_tol = max(14.0, ch * 0.08)
+            dist_top = abs(ay0 - base_y_px)
+            dist_bot = abs(ay1 - base_y_px)
+            if require_baseline_anchor and min(dist_top, dist_bot) > anchor_tol:
+                continue
+            if dist_top >= dist_bot:
+                # Bar extends upward; nominal edge is midpoint of the top border stroke
+                tip_px = top + 0.5 * (top_outer + max(top_outer, by - 1))
+            else:
+                tip_px = top + 0.5 * (bot_outer + min(bot_outer, by + bh))
+        else:
+            anchor_tol = max(14.0, cw * 0.08)
+            dist_right = abs(ax1 - base_x_px)
+            dist_left = abs(ax0 - base_x_px)
+            if require_baseline_anchor and min(dist_right, dist_left) > anchor_tol:
+                continue
+            if dist_right >= dist_left:
+                tip_px = left + 0.5 * (right_outer + min(right_outer, bx + bw))
+            else:
+                tip_px = left + 0.5 * (left_outer + max(left_outer, bx - 1))
+
+        candidates.append((ax0, ay0, ax1, ay1, float(tip_px)))
+
+    return candidates
 
 
 def extract_bar_chart(
@@ -319,16 +974,34 @@ def extract_bar_chart(
     min_bar_height: int = 4,
     color_space: str = "lab",
     category_labels: Sequence[str] | None = None,
+    exclude_boxes: Sequence[Sequence[float]] | None = None,
+    bar_mode: str = "auto",
+    require_baseline_anchor: bool = True,
 ) -> list[dict[str, Any]]:
-    """Extract bar values (and optional error bars) from vertical or horizontal bar charts."""
+    """Extract bar values (and optional error bars) from vertical or horizontal bar charts.
+
+    Supports saturated colored bars, grayscale/black/patterned solid bars, and white/hollow
+    outlined bars (automatically selected in ``bar_mode='auto'`` when target color is
+    near-white or near plot background, or forced via ``bar_mode='outlined'``). Set
+    ``require_baseline_anchor=False`` for stacked bar charts whose upper segments do not
+    touch the axis baseline.
+    """
     if orientation not in {"vertical", "horizontal"}:
         raise ValueError("orientation must be 'vertical' or 'horizontal'")
+    if bar_mode not in {"auto", "filled", "outlined"}:
+        raise ValueError("bar_mode must be 'auto', 'filled', or 'outlined'")
+
     height, width = image_rgb.shape[:2]
     eff_roi = list(roi) if roi is not None else calibration.plot_box()
     left, top, right, bottom = _normalise_roi(eff_roi, width, height)
     if right - left > 12 and bottom - top > 12:
         left, top, right, bottom = left + 2, top + 2, right - 2, bottom - 2
     crop = image_rgb[top : bottom + 1, left : right + 1]
+    ch, cw = crop.shape[:2]
+    bg_rgb = _estimate_plot_background_rgb(crop)
+
+    excluded_full = _build_exclusion_mask(height, width, exclude_boxes)
+    excluded_crop = excluded_full[top : bottom + 1, left : right + 1] if excluded_full is not None else None
 
     base_x_px, base_y_px = calibration.data_to_pixel(baseline_data, baseline_data)
     base_y_px = float(np.clip(base_y_px, top, bottom))
@@ -337,58 +1010,169 @@ def extract_bar_chart(
     bars: list[dict[str, Any]] = []
     for s_idx, spec in enumerate(series_list, 1):
         name = str(spec.get("name", f"series_{s_idx}"))
-        color = spec["color"]
-        default_tol = 22.0 if color_space.lower() == "lab" else 65.0
-        tol = float(spec.get("tolerance", default_tol))
+        color = spec.get("color")
+        series_mode = str(spec.get("bar_mode", spec.get("mode", bar_mode))).lower()
+        if series_mode not in {"auto", "filled", "outlined"}:
+            raise ValueError(f"Unsupported bar_mode for series '{name}': {series_mode}")
+        series_anchor = bool(spec.get("require_baseline_anchor", require_baseline_anchor))
 
-        dist = color_distance_map(crop, color, color_space=color_space)
-        mask = (dist <= tol).astype(np.uint8) * 255
-        # Close tiny internal gaps from horizontal gridlines
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        use_outlined = series_mode == "outlined" or (
+            series_mode == "auto" and (color is None or _is_near_background(color, bg_rgb))
+        )
 
-        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        for lbl in range(1, num_labels):
-            bx = int(stats[lbl, cv2.CC_STAT_LEFT])
-            by = int(stats[lbl, cv2.CC_STAT_TOP])
-            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
-            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-            area = int(stats[lbl, cv2.CC_STAT_AREA])
-            if bw < min_bar_width or bh < min_bar_height:
-                continue
-            # Solid rectangular fill check (skip thin scattered noise / legend outlines)
-            fill_ratio = area / max(1, bw * bh)
-            if fill_ratio < 0.45:
-                continue
+        detected_boxes: list[tuple[int, int, int, int, float]] = []
+        if use_outlined:
+            detected_boxes = _extract_outlined_bars_for_series(
+                crop=crop,
+                left=left,
+                top=top,
+                base_x_px=base_x_px,
+                base_y_px=base_y_px,
+                orientation=orientation,
+                spec=spec,
+                bg_rgb=bg_rgb,
+                color_space=color_space,
+                min_bar_width=min_bar_width,
+                min_bar_height=min_bar_height,
+                excluded_crop=excluded_crop,
+                require_baseline_anchor=series_anchor,
+            )
+            bar_matches_err = False
+        else:
+            if color is None:
+                raise ValueError(f"Series '{name}' requires 'color' when bar_mode='filled'")
+            is_achrom = _is_achromatic(color)
+            if "tolerance" in spec and spec["tolerance"] is not None:
+                tol = float(spec["tolerance"])
+            else:
+                if is_achrom:
+                    tol = 14.0 if color_space.lower() == "lab" else 36.0
+                else:
+                    tol = 22.0 if color_space.lower() == "lab" else 65.0
 
-            ax0, ay0 = left + bx, top + by
-            ax1, ay1 = ax0 + bw - 1, ay0 + bh - 1
+            dist = color_distance_map(crop, color, color_space=color_space)
+            mask_bool = dist <= tol
+            mask_bool &= ~_background_shield_mask(crop, dist, color, bg_rgb, color_space)
+            if excluded_crop is not None:
+                mask_bool &= ~excluded_crop
+            mask = mask_bool.astype(np.uint8) * 255
+
+            if is_achrom and float(np.mean(color)) < 110.0:
+                # Seal tiny interior pattern dots (e.g. polka-dot black bars) without merging adjacent bars
+                mask = _fill_small_holes(
+                    mask,
+                    max_hole_area=max(36, int(cw * ch * 0.0003)),
+                    max_hole_dim=max(10, int(min(cw, ch) * 0.025)),
+                )
+                # Resolution-adaptive opening severs thick 1-8 px outlines of adjacent bars & error-bar stems
+                open_w = max(min(5, max(3, min_bar_width - 1)), min(11, int(round(cw * 0.0095))))
+                open_h = max(min(3, max(2, min_bar_height - 1)), min(9, int(round(ch * 0.0095))))
+                open_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (open_w, open_h))
+                mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
+            else:
+                # Close tiny internal gaps from horizontal gridlines or fine stripes
+                kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+                mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+            if excluded_crop is not None:
+                mask[excluded_crop] = 0
+
+            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            for lbl in range(1, num_labels):
+                bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+                by = int(stats[lbl, cv2.CC_STAT_TOP])
+                bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+                bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+                if bw < min_bar_width or bh < min_bar_height:
+                    continue
+
+                # Trim protruding same-colored error-bar stems / thin spurs using row/column fill profile
+                comp = labels[by : by + bh, bx : bx + bw] == lbl
+                if orientation == "vertical":
+                    row_fill = comp.mean(axis=1)
+                    good_rows = np.flatnonzero(row_fill >= 0.35)
+                    if good_rows.size == 0:
+                        continue
+                    r0, r1 = int(good_rows[0]), int(good_rows[-1])
+                    sub = comp[r0 : r1 + 1, :]
+                    col_fill = sub.mean(axis=0)
+                    good_cols = np.flatnonzero(col_fill >= 0.25)
+                    if good_cols.size == 0:
+                        continue
+                    c0, c1 = int(good_cols[0]), int(good_cols[-1])
+                else:
+                    col_fill = comp.mean(axis=0)
+                    good_cols = np.flatnonzero(col_fill >= 0.35)
+                    if good_cols.size == 0:
+                        continue
+                    c0, c1 = int(good_cols[0]), int(good_cols[-1])
+                    sub = comp[:, c0 : c1 + 1]
+                    row_fill = sub.mean(axis=1)
+                    good_rows = np.flatnonzero(row_fill >= 0.25)
+                    if good_rows.size == 0:
+                        continue
+                    r0, r1 = int(good_rows[0]), int(good_rows[-1])
+
+                tbx, tby = bx + c0, by + r0
+                tbw, tbh = c1 - c0 + 1, r1 - r0 + 1
+                if tbw < min_bar_width or tbh < min_bar_height:
+                    continue
+                trimmed_area = int(comp[r0 : r1 + 1, c0 : c1 + 1].sum())
+                fill_ratio = trimmed_area / max(1, tbw * tbh)
+                if fill_ratio < 0.45:
+                    continue
+
+                ax0, ay0 = left + tbx, top + tby
+                ax1, ay1 = ax0 + tbw - 1, ay0 + tbh - 1
+                if orientation == "vertical":
+                    anchor_tol = max(14.0, ch * 0.08)
+                    dist_top = abs(ay0 - base_y_px)
+                    dist_bot = abs(ay1 - base_y_px)
+                    if series_anchor and min(dist_top, dist_bot) > anchor_tol:
+                        continue
+                    tip_px = float(ay0) if dist_top >= dist_bot else float(ay1)
+                else:
+                    anchor_tol = max(14.0, cw * 0.08)
+                    dist_right = abs(ax1 - base_x_px)
+                    dist_left = abs(ax0 - base_x_px)
+                    if series_anchor and min(dist_right, dist_left) > anchor_tol:
+                        continue
+                    tip_px = float(ax1) if dist_right >= dist_left else float(ax0)
+                detected_boxes.append((ax0, ay0, ax1, ay1, tip_px))
+
+            bar_matches_err = _color_pair_distance(color, error_bar_color, color_space="rgb") <= error_bar_tolerance
+
+        for ax0, ay0, ax1, ay1, tip_px in detected_boxes:
             cx = (ax0 + ax1) / 2.0
             cy = (ay0 + ay1) / 2.0
+            if excluded_full is not None and excluded_full[int(round(cy)), int(round(cx))]:
+                continue
 
             if orientation == "vertical":
-                # Determine whether bar extends above (positive) or below (negative) baseline
-                dist_top = abs(ay0 - base_y_px)
-                dist_bot = abs(ay1 - base_y_px)
-                tip_y = float(ay0) if dist_top >= dist_bot else float(ay1)
-                x_val, y_val = calibration.pixel_to_data(cx, tip_y)
+                x_val, y_val = calibration.pixel_to_data(cx, tip_px)
                 record: dict[str, Any] = {
                     "series": name,
                     "center_pixel": round(cx, 2),
-                    "tip_pixel": round(tip_y, 2),
+                    "tip_pixel": round(tip_px, 2),
                     "x": float(x_val),
                     "value": float(y_val),
                     "bar_box": [ax0, ay0, ax1, ay1],
                 }
                 if detect_error_bars:
+                    extends_up = abs(ay0 - base_y_px) >= abs(ay1 - base_y_px)
+                    trace_up = not (bar_matches_err and not extends_up)
+                    trace_down = not (bar_matches_err and extends_up)
                     etop, ebot = _detect_vertical_error_bar(
                         image_rgb,
                         int(round(cx)),
-                        int(round(tip_y)),
+                        int(round(tip_px)),
                         top,
                         bottom,
                         error_bar_color=error_bar_color,
                         tolerance=error_bar_tolerance,
+                        excluded_mask=excluded_full,
+                        trace_up=trace_up,
+                        trace_down=trace_down,
                     )
                     if etop is not None:
                         _, err_high = calibration.pixel_to_data(cx, etop)
@@ -402,20 +1186,42 @@ def extract_bar_chart(
                         record["err_bottom_pixel"] = ebot
                 bars.append(record)
             else:
-                dist_right = abs(ax1 - base_x_px)
-                dist_left = abs(ax0 - base_x_px)
-                tip_x = float(ax1) if dist_right >= dist_left else float(ax0)
-                x_val, y_val = calibration.pixel_to_data(tip_x, cy)
-                bars.append(
-                    {
-                        "series": name,
-                        "center_pixel": round(cy, 2),
-                        "tip_pixel": round(tip_x, 2),
-                        "y": float(y_val),
-                        "value": float(x_val),
-                        "bar_box": [ax0, ay0, ax1, ay1],
-                    }
-                )
+                x_val, y_val = calibration.pixel_to_data(tip_px, cy)
+                record = {
+                    "series": name,
+                    "center_pixel": round(cy, 2),
+                    "tip_pixel": round(tip_px, 2),
+                    "y": float(y_val),
+                    "value": float(x_val),
+                    "bar_box": [ax0, ay0, ax1, ay1],
+                }
+                if detect_error_bars:
+                    extends_right = abs(ax1 - base_x_px) >= abs(ax0 - base_x_px)
+                    trace_right = not (bar_matches_err and not extends_right)
+                    trace_left = not (bar_matches_err and extends_right)
+                    eleft, eright = _detect_horizontal_error_bar(
+                        image_rgb,
+                        int(round(tip_px)),
+                        int(round(cy)),
+                        left,
+                        right,
+                        error_bar_color=error_bar_color,
+                        tolerance=error_bar_tolerance,
+                        excluded_mask=excluded_full,
+                        trace_left=trace_left,
+                        trace_right=trace_right,
+                    )
+                    if eright is not None:
+                        err_high, _ = calibration.pixel_to_data(eright, cy)
+                        record["err_high"] = float(err_high)
+                        record["err_plus"] = float(err_high - x_val)
+                        record["err_right_pixel"] = eright
+                    if eleft is not None:
+                        err_low, _ = calibration.pixel_to_data(eleft, cy)
+                        record["err_low"] = float(err_low)
+                        record["err_minus"] = float(x_val - err_low)
+                        record["err_left_pixel"] = eleft
+                bars.append(record)
 
     bars.sort(key=lambda b: b["center_pixel"])
     # Assign category indices / names cleanly per series order
@@ -443,6 +1249,7 @@ def extract_scatter_points(
     detect_error_bars: bool = False,
     error_bar_color: Sequence[int] = (0, 0, 0),
     error_bar_tolerance: float = 85.0,
+    exclude_boxes: Sequence[Sequence[float]] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract scatter-plot marker centroids (and optional vertical error bars) per series."""
     height, width = image_rgb.shape[:2]
@@ -452,6 +1259,9 @@ def extract_scatter_points(
         left, top, right, bottom = left + 2, top + 2, right - 2, bottom - 2
     crop = image_rgb[top : bottom + 1, left : right + 1]
 
+    excluded_full = _build_exclusion_mask(height, width, exclude_boxes)
+    excluded_crop = excluded_full[top : bottom + 1, left : right + 1] if excluded_full is not None else None
+
     records: list[dict[str, Any]] = []
     for s_idx, spec in enumerate(series_list, 1):
         name = str(spec.get("name", f"series_{s_idx}"))
@@ -460,11 +1270,17 @@ def extract_scatter_points(
         tol = float(spec.get("tolerance", default_tol))
 
         dist = color_distance_map(crop, color, color_space=color_space)
-        mask = (dist <= tol).astype(np.uint8) * 255
+        mask_bool = dist <= tol
+        if excluded_crop is not None:
+            mask_bool &= ~excluded_crop
+        mask = mask_bool.astype(np.uint8) * 255
         num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
 
         pts_local: list[dict[str, Any]] = []
+        crop_h, crop_w = crop.shape[:2]
         for lbl in range(1, num_labels):
+            bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+            by = int(stats[lbl, cv2.CC_STAT_TOP])
             area = int(stats[lbl, cv2.CC_STAT_AREA])
             bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
             bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
@@ -473,8 +1289,13 @@ def extract_scatter_points(
             aspect = max(bw, bh) / max(1, min(bw, bh))
             if aspect > 4.0:
                 continue  # Skip thin line segments or axis fragments
+            touches_border = bx == 0 or by == 0 or bx + bw >= crop_w or by + bh >= crop_h
+            if touches_border and aspect >= 1.8:
+                continue  # Skip inward axis tick marks touching plot frame border
             cx = left + float(centroids[lbl][0])
             cy = top + float(centroids[lbl][1])
+            if excluded_full is not None and excluded_full[int(round(cy)), int(round(cx))]:
+                continue
             xv, yv = calibration.pixel_to_data(cx, cy)
             rec: dict[str, Any] = {
                 "series": name,
@@ -493,6 +1314,7 @@ def extract_scatter_points(
                     bottom,
                     error_bar_color=error_bar_color,
                     tolerance=error_bar_tolerance,
+                    excluded_mask=excluded_full,
                 )
                 if etop is not None:
                     _, eh = calibration.pixel_to_data(cx, etop)
@@ -515,23 +1337,84 @@ def digitize_pixel_points(
     pixel_points: Sequence[dict[str, Any]],
     calibration: AxisCalibration,
 ) -> list[dict[str, Any]]:
-    """Convert agent-read pixel coordinates directly into calibrated X/Y data values."""
+    """Convert agent-read pixel coordinates directly into calibrated X/Y data values.
+
+    Preserves optional boxplot/grouping fields such as ``group``, ``stat`` (e.g.
+    ``min``/``q1``/``median``/``q3``/``max``), ``category``, ``panel``, and ``note``.
+    """
+    reserved = {"point_id", "series", "label", "group", "stat", "x_pixel", "y_pixel", "x", "y"}
     out: list[dict[str, Any]] = []
     for idx, item in enumerate(pixel_points, 1):
         xp = float(item["x_pixel"])
         yp = float(item["y_pixel"])
         xv, yv = calibration.pixel_to_data(xp, yp)
+        default_label = (
+            f"{item['group']}_{item['stat']}"
+            if item.get("group") is not None and item.get("stat") is not None
+            else f"P{idx}"
+        )
         row: dict[str, Any] = {
             "point_id": idx,
             "series": str(item.get("series", "manual")),
-            "label": str(item.get("label", f"P{idx}")),
-            "x_pixel": xp,
-            "y_pixel": yp,
-            "x": float(xv),
-            "y": float(yv),
+            "label": str(item.get("label", default_label)),
         }
+        if item.get("group") is not None:
+            row["group"] = str(item["group"])
+        if item.get("stat") is not None:
+            row["stat"] = str(item["stat"])
+        for key, val in item.items():
+            if key in reserved or val is None:
+                continue
+            if isinstance(val, (str, int, float, bool)):
+                row[key] = val
+        row["x_pixel"] = xp
+        row["y_pixel"] = yp
+        row["x"] = float(xv)
+        row["y"] = float(yv)
         out.append(row)
     return out
+
+
+def _draw_dashed_line(
+    draw: ImageDraw.ImageDraw,
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    fill: tuple[int, int, int],
+    width: int = 2,
+    dash: int = 6,
+    gap: int = 4,
+) -> None:
+    x0, y0 = p0
+    x1, y1 = p1
+    dist = math.hypot(x1 - x0, y1 - y0)
+    if dist < 1e-6:
+        return
+    ux, uy = (x1 - x0) / dist, (y1 - y0) / dist
+    pos = 0.0
+    step = float(dash + gap)
+    while pos < dist:
+        end = min(dist, pos + dash)
+        draw.line(
+            [(x0 + ux * pos, y0 + uy * pos), (x0 + ux * end, y0 + uy * end)],
+            fill=fill,
+            width=width,
+        )
+        pos += step
+
+
+def _draw_dashed_rect(
+    draw: ImageDraw.ImageDraw,
+    box: tuple[int, int, int, int],
+    fill: tuple[int, int, int],
+    width: int = 2,
+    dash: int = 6,
+    gap: int = 4,
+) -> None:
+    x0, y0, x1, y1 = box
+    _draw_dashed_line(draw, (x0, y0), (x1, y0), fill=fill, width=width, dash=dash, gap=gap)
+    _draw_dashed_line(draw, (x1, y0), (x1, y1), fill=fill, width=width, dash=dash, gap=gap)
+    _draw_dashed_line(draw, (x1, y1), (x0, y1), fill=fill, width=width, dash=dash, gap=gap)
+    _draw_dashed_line(draw, (x0, y1), (x0, y0), fill=fill, width=width, dash=dash, gap=gap)
 
 
 def render_verification_overlay(
@@ -542,18 +1425,18 @@ def render_verification_overlay(
     bars: Sequence[dict[str, Any]] | None = None,
     scatters: Sequence[dict[str, Any]] | None = None,
     pixel_points: Sequence[dict[str, Any]] | None = None,
+    ribbons: Sequence[dict[str, Any]] | None = None,
+    exclude_boxes: Sequence[Sequence[float]] | None = None,
 ) -> Path:
-    """Render visual QA overlay showing calibration frame and every extracted datum on original image."""
-    img = Image.fromarray(image_rgb, mode="RGB")
-    draw = ImageDraw.Draw(img)
-    font = _load_font(12)
+    """Render visual QA overlay showing calibration frame, masks, and every extracted datum."""
+    height, width = image_rgb.shape[:2]
+    base_rgba = Image.fromarray(image_rgb, mode="RGB").convert("RGBA")
+    tint = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    tdraw = ImageDraw.Draw(tint)
 
-    # 1. Calibration frame in lime green
-    x0, y0, x1, y1 = calibration.plot_box()
-    draw.rectangle([x0, y0, x1, y1], outline=(0, 200, 70), width=2)
-    draw.text((x0 + 4, max(2, y0 - 16)), f"Ymax={calibration.y_data_max:g}", fill=(0, 150, 40), font=font)
-    draw.text((x0 + 4, y1 + 3), f"Xmin={calibration.x_data_min:g}, Ymin={calibration.y_data_min:g}", fill=(0, 150, 40), font=font)
-    draw.text((max(2, x1 - 95), y1 + 3), f"Xmax={calibration.x_data_max:g}", fill=(0, 150, 40), font=font)
+    norm_excl = _normalise_exclude_boxes(exclude_boxes, width, height)
+    for x0, y0, x1, y1 in norm_excl:
+        tdraw.rectangle([x0, y0, x1, y1], fill=(255, 155, 45, 42))
 
     palette_overlay = [
         (0, 220, 255),
@@ -563,7 +1446,61 @@ def render_verification_overlay(
         (255, 80, 0),
     ]
 
-    # 2. Curves
+    # Pre-render translucent ribbon polygons onto RGBA overlay
+    ribbon_series: list[tuple[tuple[int, int, int], list[tuple[float, float]], list[tuple[float, float]], list[tuple[float, float]]]] = []
+    if ribbons:
+        by_rseries: dict[str, list[dict[str, Any]]] = {}
+        for row in ribbons:
+            by_rseries.setdefault(str(row.get("series", "ribbon")), []).append(row)
+        for s_idx, (_, rows) in enumerate(by_rseries.items()):
+            col = palette_overlay[s_idx % len(palette_overlay)]
+            xs = np.asarray([r["x"] for r in rows], dtype=np.float64)
+            y_hi = np.asarray([r["y_high"] for r in rows], dtype=np.float64)
+            y_mid = np.asarray([r["y_mid"] for r in rows], dtype=np.float64)
+            y_lo = np.asarray([r["y_low"] for r in rows], dtype=np.float64)
+            px_hi, py_hi = calibration.data_to_pixel(xs, y_hi)
+            px_mid, py_mid = calibration.data_to_pixel(xs, y_mid)
+            px_lo, py_lo = calibration.data_to_pixel(xs, y_lo)
+            upper_pts = [(float(a), float(b)) for a, b in zip(px_hi, py_hi)]
+            mid_pts = [(float(a), float(b)) for a, b in zip(px_mid, py_mid)]
+            lower_pts = [(float(a), float(b)) for a, b in zip(px_lo, py_lo)]
+            if len(upper_pts) >= 2:
+                poly = upper_pts + list(reversed(lower_pts))
+                tdraw.polygon(poly, fill=(col[0], col[1], col[2], 45))
+            ribbon_series.append((col, upper_pts, mid_pts, lower_pts))
+
+    img = Image.alpha_composite(base_rgba, tint).convert("RGB")
+    draw = ImageDraw.Draw(img)
+    font = _load_font(12)
+    small = _load_font(10)
+
+    # 0. Dashed borders for exclusion zones
+    for x0, y0, x1, y1 in norm_excl:
+        _draw_dashed_rect(draw, (x0, y0, x1, y1), fill=(215, 115, 25), width=2, dash=6, gap=4)
+        if (x1 - x0) >= 28 and (y1 - y0) >= 14:
+            draw.text((x0 + 3, y0 + 2), "EXCL", fill=(185, 90, 15), font=small)
+
+    # 1. Calibration frame in lime green
+    x0, y0, x1, y1 = calibration.plot_box()
+    draw.rectangle([x0, y0, x1, y1], outline=(0, 200, 70), width=2)
+    draw.text((x0 + 4, max(2, y0 - 16)), f"Ymax={calibration.y_data_max:g}", fill=(0, 150, 40), font=font)
+    draw.text((x0 + 4, y1 + 3), f"Xmin={calibration.x_data_min:g}, Ymin={calibration.y_data_min:g}", fill=(0, 150, 40), font=font)
+    draw.text((max(2, x1 - 95), y1 + 3), f"Xmax={calibration.x_data_max:g}", fill=(0, 150, 40), font=font)
+
+    # 2. Ribbons (upper, lower, and center envelopes)
+    for col, upper_pts, mid_pts, lower_pts in ribbon_series:
+        if len(upper_pts) >= 2:
+            draw.line(upper_pts, fill=col, width=2)
+            draw.line(lower_pts, fill=col, width=2)
+            for p_a, p_b in zip(mid_pts[:-1], mid_pts[1:]):
+                _draw_dashed_line(draw, p_a, p_b, fill=(30, 30, 30), width=1, dash=4, gap=3)
+        step = max(1, len(upper_pts) // 20)
+        for a, b in upper_pts[::step]:
+            draw.ellipse([a - 2, b - 2, a + 2, b + 2], outline=(20, 20, 20), fill=col)
+        for a, b in lower_pts[::step]:
+            draw.ellipse([a - 2, b - 2, a + 2, b + 2], outline=(20, 20, 20), fill=col)
+
+    # 3. Curves
     if curves:
         by_series: dict[str, list[dict[str, Any]]] = {}
         for row in curves:
@@ -579,15 +1516,16 @@ def render_verification_overlay(
             for a, b in pts[:: max(1, len(pts) // 25)]:
                 draw.ellipse([a - 3, b - 3, a + 3, b + 3], outline=(20, 20, 20), fill=col)
 
-    # 3. Bars + error bar endpoints
+    # 4. Bars + vertical/horizontal error bar endpoints
     if bars:
         for bar in bars:
             ax0, ay0, ax1, ay1 = bar["bar_box"]
             cx = (ax0 + ax1) / 2.0
+            cy = (ay0 + ay1) / 2.0
             tip = bar["tip_pixel"]
             draw.rectangle([ax0, ay0, ax1, ay1], outline=(0, 210, 255), width=2)
-            # Mark bar top and numeric value
-            if "x" in bar:
+            is_horizontal = (bar.get("orientation") == "horizontal") or ("x" not in bar)
+            if not is_horizontal:
                 draw.line([(ax0 - 2, tip), (ax1 + 2, tip)], fill=(255, 0, 180), width=3)
                 draw.text((max(2, cx - 18), max(2, tip - 16)), f"{bar['value']:.3g}", fill=(200, 0, 140), font=font)
                 if "err_top_pixel" in bar:
@@ -598,9 +1536,15 @@ def render_verification_overlay(
                     draw.line([(cx - 6, eb), (cx + 6, eb)], fill=(255, 40, 0), width=2)
             else:
                 draw.line([(tip, ay0 - 2), (tip, ay1 + 2)], fill=(255, 0, 180), width=3)
-                draw.text((tip + 4, max(2, (ay0 + ay1) / 2 - 7)), f"{bar['value']:.3g}", fill=(200, 0, 140), font=font)
+                draw.text((tip + 4, max(2, cy - 7)), f"{bar['value']:.3g}", fill=(200, 0, 140), font=font)
+                if "err_left_pixel" in bar:
+                    el = bar["err_left_pixel"]
+                    draw.line([(el, cy - 6), (el, cy + 6)], fill=(255, 40, 0), width=2)
+                if "err_right_pixel" in bar:
+                    er = bar["err_right_pixel"]
+                    draw.line([(er, cy - 6), (er, cy + 6)], fill=(255, 40, 0), width=2)
 
-    # 4. Scatters / manual pixel points
+    # 5. Scatters / manual pixel points
     for point_group, col in ((scatters, (255, 0, 180)), (pixel_points, (255, 120, 0))):
         if not point_group:
             continue
