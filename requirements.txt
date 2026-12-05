@@ -1,8 +1,11 @@
+# Core CLI, MCP server, and PDF/image digitization dependencies (no GUI required).
+# For the optional PySide6 desktop GUI, install with:
+#   pip install -e ".[gui]"
+# For running the test suite, install with:
+#   pip install -e ".[dev]"
 numpy>=2.0
 Pillow>=10.0
 opencv-python>=4.10
 pymupdf>=1.24
 pdfplumber>=0.11
-PySide6>=6.7
 mcp>=1.9,<2
-pytest>=8.0

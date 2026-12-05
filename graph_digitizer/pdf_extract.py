@@ -13,6 +13,7 @@ from __future__ import annotations
 import csv
 import math
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -28,19 +29,129 @@ except ModuleNotFoundError:  # pragma: no cover - optional runtime fallback
     pdfplumber = None
 
 
-CAPTION_RE = re.compile(
-    r"^(?:(?:Extended\s+Data|Supplementary)\s+)?(?:Figure|Fig\.|Table)\s*[S]?\d+[A-Za-z]?(?:[\.\:\s]|$)",
+_WS_CLASS = r"[\s\u3000\xa0]"
+_EN_PREFIX = r"(?:(?:Extended\s+Data|Supplementary|Supplemental|Appendix)\s+)"
+_EN_NUM = r"[SA]?[0-9０-９]+(?:[.\-][0-9０-９]+)?[A-Za-z]?(?:\s*\([A-Za-z0-9]+\))?"
+_ZH_NUM = r"[SA]?[0-9０-９]+(?:[.\-－][A-Za-z0-9０-９]+)?[A-Za-z]?(?:[\s\u3000\xa0]*[（(][^）)]{1,8}[)）])?"
+# Reject English & Chinese prose sentences when no caption punctuation follows the label number.
+_EN_PROSE_BLOCK = (
+    r"(?!(?:shows?|showed|shown|demonstrates?|demonstrated|illustrates?|illustrated|"
+    r"presents?|presented|summarizes?|summarized|compares?|compared|indicates?|indicated|"
+    r"displays?|displayed|depicts?|depicted|reveals?|revealed|lists?|listed|gives?|gave|"
+    r"provides?|provided|reports?|reported|is|was|are|were|has|have|had|can|could|may|might|"
+    r"and|to|in|of|with|from|for|that|which)\b)"
+)
+_ZH_PROSE_BLOCK = (
+    r"(?!可以|可看|可得|能够|看出|可见|可知|得出|发现|显示|表明|说明|反映|揭示|列出|给出|统计|汇总|所示|"
+    r"结果|中|内|的|和|与|及|为|是|如|见|在|由|从|呈|将|把|采用|利用|对比|比较|分别)"
+)
+
+TABLE_CAPTION_RE = re.compile(
+    rf"^(?:{_EN_PREFIX}?(?:T\s*a\s*b\s*l\s*e|Tab\.?)\s*{_EN_NUM}"
+    rf"(?:[\.\:\|\—\–\-]|$|[\s\u3000\xa0]+{_EN_PROSE_BLOCK})"
+    rf"|(?:(?:附|续){_WS_CLASS}*)?表{_WS_CLASS}*{_ZH_NUM}(?![A-Za-z0-9０-９]|[.\-－][A-Za-z0-9０-９])"
+    rf"(?:[.:：．、—–\|]|$|[\s\u3000\xa0]*{_ZH_PROSE_BLOCK}))",
     re.IGNORECASE,
 )
-NUMERIC_TICK_RE = re.compile(r"^[+\-−–]?\d+(?:\.\d+)?(?:[eE][+\-−]?\d+)?$")
+
+FIGURE_CAPTION_RE = re.compile(
+    rf"^(?:{_EN_PREFIX}?(?:F\s*i\s*g\s*u\s*r\s*e|Fig\.?)\s*{_EN_NUM}"
+    rf"(?:[\.\:\|\—\–\-]|$|[\s\u3000\xa0]+{_EN_PROSE_BLOCK})"
+    rf"|(?:(?:附|插){_WS_CLASS}*)?图{_WS_CLASS}*{_ZH_NUM}(?![A-Za-z0-9０-９]|[.\-－][A-Za-z0-9０-９])"
+    rf"(?:[.:：．、—–\|]|$|[\s\u3000\xa0]*{_ZH_PROSE_BLOCK}))",
+    re.IGNORECASE,
+)
+
+CAPTION_RE = re.compile(
+    rf"(?:{FIGURE_CAPTION_RE.pattern})|(?:{TABLE_CAPTION_RE.pattern})",
+    re.IGNORECASE,
+)
+
+NUMERIC_TICK_RE = re.compile(
+    r"^[+\-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+\-]?\d+)?$"
+    r"|^[+\-]?\.\d+(?:[eE][+\-]?\d+)?$"
+)
+
+_SUPERSCRIPT_MAP = str.maketrans(
+    {
+        "⁰": "0",
+        "¹": "1",
+        "²": "2",
+        "³": "3",
+        "⁴": "4",
+        "⁵": "5",
+        "⁶": "6",
+        "⁷": "7",
+        "⁸": "8",
+        "⁹": "9",
+        "⁺": "+",
+        "⁻": "-",
+    }
+)
+_SIGN_MAP = str.maketrans({"−": "-", "–": "-", "—": "-", "－": "-", "＋": "+", "％": "%"})
+
+_POW10_CARET_RE = re.compile(
+    r"^(?:(?P<mant>[+\-]?(?:\d+(?:\.\d+)?|\.\d+))\s*[×xX\*·•]\s*)?"
+    r"(?P<sign>[+\-]?)10\s*\^\s*(?:\{(?P<eb>[+\-]?\d+)\}|\((?P<ep>[+\-]?\d+)\)|(?P<e>[+\-]?\d+))$"
+)
+_POW10_SUP_RE = re.compile(
+    r"^(?:(?P<mant>[+\-]?(?:\d+(?:\.\d+)?|\.\d+))\s*[×xX\*·•]\s*)?"
+    r"(?P<sign>[+\-]?)10(?P<sup>[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+)$"
+)
+_BASE10_SPAN_RE = re.compile(
+    r"^(?:[+\-]?(?:\d+(?:\.\d+)?|\.\d+)\s*[×xX\*·•]\s*)?[+\-]?10$"
+)
+
+
+def _clean_utf8(text: str) -> str:
+    """Return clean UTF-8 text without null bytes or lone surrogates."""
+    cleaned = text.replace("\x00", "").replace("\ufeff", "")
+    return cleaned.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def _parse_number(token: str) -> float | None:
-    s = token.strip().replace("−", "-").replace("–", "-").replace(",", "")
+    """Parse standard numbers, comma thousands, `%` suffixes, `10^n`, and Unicode superscripts."""
+    s = _clean_utf8(token).strip().translate(_SIGN_MAP)
+    if not s:
+        return None
+    if s.endswith("%"):
+        s = s[:-1].strip()
+        if not s or s.endswith("%"):
+            return None
+
+    m_sup = _POW10_SUP_RE.match(s)
+    if m_sup:
+        exp_str = m_sup.group("sup").translate(_SUPERSCRIPT_MAP)
+        if not re.fullmatch(r"[+\-]?\d+", exp_str):
+            return None
+        exp = int(exp_str)
+        if abs(exp) > 100:
+            return None
+        mant = m_sup.group("mant")
+        sign = m_sup.group("sign")
+        mant_val = float(mant) if mant else (-1.0 if sign == "-" else 1.0)
+        val = mant_val * (10.0 ** exp)
+        return val if math.isfinite(val) else None
+
+    m_caret = _POW10_CARET_RE.match(s)
+    if m_caret:
+        exp_str = m_caret.group("eb") or m_caret.group("ep") or m_caret.group("e")
+        if exp_str is None:
+            return None
+        exp = int(exp_str)
+        if abs(exp) > 100:
+            return None
+        mant = m_caret.group("mant")
+        sign = m_caret.group("sign")
+        mant_val = float(mant) if mant else (-1.0 if sign == "-" else 1.0)
+        val = mant_val * (10.0 ** exp)
+        return val if math.isfinite(val) else None
+
     if not NUMERIC_TICK_RE.match(s):
         return None
     try:
-        return float(s)
+        val = float(s.replace(",", ""))
+        return val if math.isfinite(val) else None
     except ValueError:
         return None
 
@@ -79,20 +190,121 @@ def _extract_captions(page: pymupdf.Page) -> list[dict[str, Any]]:
     for block in page.get_text("blocks"):
         if len(block) < 5:
             continue
-        x0, y0, x1, y1, text = block[0], block[1], block[2], block[3], str(block[4]).strip()
-        if not text:
+        x0, y0, x1, y1 = float(block[0]), float(block[1]), float(block[2]), float(block[3])
+        raw_text = _clean_utf8(str(block[4])).strip()
+        if not raw_text:
             continue
-        one_line = re.sub(r"\s+", " ", text)
-        if CAPTION_RE.match(one_line):
-            kind = "table" if one_line.lower().startswith("table") or " table " in one_line[:30].lower() else "figure"
+        one_line = re.sub(r"[\s\u3000\xa0]+", " ", raw_text).strip()
+        one_line_nfkc = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", one_line)).strip()
+        matched_text: str | None = None
+        matched_norm: str | None = None
+        if CAPTION_RE.match(one_line_nfkc):
+            matched_text = one_line
+            matched_norm = one_line_nfkc
+        else:
+            # Handle blocks where a short axis/panel label precedes the caption line
+            raw_lines = [re.sub(r"[\s\u3000\xa0]+", " ", ln).strip() for ln in raw_text.splitlines()]
+            raw_lines = [ln for ln in raw_lines if ln]
+            if 2 <= len(raw_lines) <= 8:
+                for idx in range(1, min(4, len(raw_lines))):
+                    prev_lines = raw_lines[:idx]
+                    if all(len(p) <= 40 and not p.endswith((",", "，", ";", "；")) for p in prev_lines):
+                        candidate = " ".join(raw_lines[idx:])
+                        cand_nfkc = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", candidate)).strip()
+                        if CAPTION_RE.match(cand_nfkc):
+                            matched_text = candidate
+                            matched_norm = cand_nfkc
+                            break
+        if matched_text is not None and matched_norm is not None:
+            kind = "table" if TABLE_CAPTION_RE.match(matched_norm) else "figure"
             captions.append(
                 {
                     "kind": kind,
-                    "text": one_line,
+                    "text": matched_text,
                     "rect_pts": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
                 }
             )
     return captions
+
+
+def _clean_raw_tables(raw_tables: Sequence[Any]) -> list[list[list[str]]]:
+    valid: list[list[list[str]]] = []
+    for raw_tbl in raw_tables or []:
+        cleaned = [
+            [re.sub(r"[\s\u3000\xa0]+", " ", _clean_utf8(cell or "")).strip() for cell in row]
+            for row in raw_tbl
+            if any(_clean_utf8(cell or "").strip() for cell in row)
+        ]
+        if len(cleaned) >= 2 and max(len(r) for r in cleaned) >= 2:
+            valid.append(cleaned)
+    return valid
+
+
+def _extract_page_tables(
+    p_page: Any,
+    page_drawings: Sequence[dict[str, Any]],
+    tbl_captions: Sequence[dict[str, Any]],
+    pw: float,
+    ph: float,
+) -> list[tuple[list[list[str]], str]]:
+    """Extract native tables including borderless scientific three-line tables (`三线表`)."""
+    # 1. Default line-guided strategy (works for boxed grid tables)
+    valid = _clean_raw_tables(p_page.extract_tables() or [])
+    if valid:
+        out: list[tuple[list[list[str]], str]] = []
+        for idx, tbl in enumerate(valid):
+            cap = tbl_captions[idx]["text"] if idx < len(tbl_captions) else (tbl_captions[0]["text"] if tbl_captions else "")
+            out.append((tbl, cap))
+        return out
+
+    # 2. Horizontal-lines + vertical-text strategy (handles standard academic three-line tables)
+    valid = _clean_raw_tables(
+        p_page.extract_tables(table_settings={"vertical_strategy": "text", "horizontal_strategy": "lines"}) or []
+    )
+    if valid:
+        out = []
+        for idx, tbl in enumerate(valid):
+            cap = tbl_captions[idx]["text"] if idx < len(tbl_captions) else (tbl_captions[0]["text"] if tbl_captions else "")
+            out.append((tbl, cap))
+        return out
+
+    # 3. Rule-band cropped text/text fallback when table caption(s) exist on this page
+    if not tbl_captions:
+        return []
+
+    h_rules: list[tuple[float, float, float]] = []  # (y, x0, x1)
+    for d in page_drawings:
+        r = d.get("rect")
+        if r is None:
+            continue
+        if r.height <= 3.0 and r.width >= pw * 0.25:
+            h_rules.append(((float(r.y0) + float(r.y1)) / 2.0, float(r.x0), float(r.x1)))
+        for it in d.get("items", []):
+            if it[0] == "l":
+                p1, p2 = it[1], it[2]
+                if abs(p1.y - p2.y) <= 1.2 and abs(p2.x - p1.x) >= pw * 0.25:
+                    h_rules.append(((float(p1.y) + float(p2.y)) / 2.0, min(float(p1.x), float(p2.x)), max(float(p1.x), float(p2.x))))
+
+    out = []
+    sorted_caps = sorted(tbl_captions, key=lambda c: c["rect_pts"][1])
+    for c_idx, cap in enumerate(sorted_caps):
+        cap_y1 = float(cap["rect_pts"][3])
+        next_y0 = float(sorted_caps[c_idx + 1]["rect_pts"][1]) if c_idx + 1 < len(sorted_caps) else ph
+        band_rules = [hr for hr in h_rules if cap_y1 - 6.0 <= hr[0] <= min(next_y0, cap_y1 + 520.0)]
+        if len(band_rules) >= 2:
+            top_y = max(0.0, min(hr[0] for hr in band_rules) - 2.0)
+            bot_y = min(ph, max(hr[0] for hr in band_rules) + 2.0)
+            min_x = max(0.0, min(hr[1] for hr in band_rules) - 4.0)
+            max_x = min(pw, max(hr[2] for hr in band_rules) + 4.0)
+            if max_x > min_x + 40.0 and bot_y > top_y + 18.0:
+                cropped = p_page.crop((min_x, top_y, max_x, bot_y))
+                c_tbls = _clean_raw_tables(
+                    cropped.extract_tables(table_settings={"vertical_strategy": "text", "horizontal_strategy": "text"})
+                    or []
+                )
+                for tbl in c_tbls:
+                    out.append((tbl, cap["text"]))
+    return out
 
 
 def inspect_pdf_figures(
@@ -202,13 +414,16 @@ def inspect_pdf_figures(
                     if not (vx1 < x0 or vx0 > x1 or vy1 < y0 or vy0 > y1)
                 )
 
-                # Match nearest figure caption vertically
+                # Match nearest figure caption vertically, preferring same column in multi-column layouts
                 matched_caption = ""
                 if fig_captions:
-                    best_cap = min(
-                        fig_captions,
-                        key=lambda c: min(abs(c["rect_pts"][1] - y1), abs(y0 - c["rect_pts"][3])),
-                    )
+                    def _cap_dist(c: dict[str, Any]) -> float:
+                        cx0, cy0, cx1, cy1 = c["rect_pts"]
+                        v_gap = min(abs(cy0 - y1), abs(y0 - cy1))
+                        h_gap = max(0.0, max(x0, cx0) - min(x1, cx1))
+                        return v_gap + 2.0 * h_gap
+
+                    best_cap = min(fig_captions, key=_cap_dist)
                     matched_caption = best_cap["text"]
 
                 figures.append(
@@ -232,22 +447,15 @@ def inspect_pdf_figures(
                     }
                 )
 
-            # 2. Extract native text tables via pdfplumber
+            # 2. Extract native text tables via pdfplumber (with three-line table fallback)
             if plumber_doc is not None:
                 p_page = plumber_doc.pages[pno - 1]
-                extracted = p_page.extract_tables() or []
-                for t_idx, raw_tbl in enumerate(extracted, 1):
-                    cleaned = [
-                        [re.sub(r"\s+", " ", (cell or "")).strip() for cell in row]
-                        for row in raw_tbl
-                        if any((cell or "").strip() for cell in row)
-                    ]
-                    if len(cleaned) < 2 or max(len(r) for r in cleaned) < 2:
-                        continue
+                page_drws = page.get_drawings()
+                extracted_pairs = _extract_page_tables(p_page, page_drws, tbl_captions, pw, ph)
+                for t_idx, (cleaned, t_cap) in enumerate(extracted_pairs, 1):
                     tbl_csv = out_dir / f"page_{pno:02d}_table_{t_idx:02d}.csv"
                     with tbl_csv.open("w", newline="", encoding="utf-8") as f:
                         csv.writer(f).writerows(cleaned)
-                    t_cap = tbl_captions[t_idx - 1]["text"] if t_idx - 1 < len(tbl_captions) else (tbl_captions[0]["text"] if tbl_captions else "")
                     tables.append(
                         {
                             "table_id": f"p{pno}_tbl{t_idx}",
@@ -356,21 +564,84 @@ def _fit_linear_axis(pairs: list[tuple[float, float]]) -> tuple[float, float, fl
         return float(slope), float(intercept), r2
 
     slope, intercept, r2 = _lsq(uniq)
-    if r2 >= 0.995 or len(uniq) == 2:
+    # Never drop down to 2 points (any 2 points trivially have R^2 = 1.0, which would mask log axes)
+    if r2 >= 0.995 or len(uniq) <= 3:
         return (slope, intercept, r2, len(uniq))
 
-    # Try dropping a single stray numeric label (e.g., panel number or annotation)
-    best: tuple[float, float, float, int] | None = None
+    # Try dropping a single stray numeric label (e.g., panel number or annotation), keeping >= 3 points
+    best: tuple[float, float, float, int] = (slope, intercept, r2, len(uniq))
     for drop_i in range(len(uniq)):
         sub = [p for idx, p in enumerate(uniq) if idx != drop_i]
         s, b, r = _lsq(sub)
-        if best is None or r > best[2]:
+        if r > best[2]:
             best = (s, b, r, len(sub))
     return best
 
 
+def _dedup_axis_ticks(pairs: list[tuple[float, float, float]]) -> list[tuple[float, float]]:
+    """Deduplicate ``(coord, value, dist_to_axis)`` ticks, keeping the label nearest the axis."""
+    if not pairs:
+        return []
+    ordered = sorted(pairs, key=lambda p: (p[0], p[2]))
+    clusters: list[list[tuple[float, float, float]]] = [[ordered[0]]]
+    for item in ordered[1:]:
+        if abs(item[0] - clusters[-1][-1][0]) <= 2.0:
+            clusters[-1].append(item)
+        else:
+            clusters.append([item])
+    out: list[tuple[float, float]] = []
+    for cl in clusters:
+        best = min(cl, key=lambda p: p[2])
+        out.append((best[0], best[1]))
+    return out
+
+
+def _fit_axis_auto(
+    pairs: list[tuple[float, float, float]] | list[tuple[float, float]],
+) -> tuple[float, float, float, int, str] | None:
+    """Fit linear tick regression; fall back to log10 regression when positive ticks are logarithmic.
+
+    Returns ``(slope, intercept, r2, n_used, scale)`` where ``scale`` is ``"linear"`` or ``"log"``.
+    """
+    if not pairs:
+        return None
+    if len(pairs[0]) == 3:
+        uniq = _dedup_axis_ticks(pairs)  # type: ignore[arg-type]
+    else:
+        uniq = _dedup_axis_ticks([(p[0], p[1], 0.0) for p in pairs])  # type: ignore[misc]
+    if len(uniq) < 2:
+        return None
+
+    lin = _fit_linear_axis(uniq)
+    if lin is not None and lin[2] >= 0.995 and lin[3] == len(uniq):
+        return (lin[0], lin[1], lin[2], lin[3], "linear")
+
+    # Test log10 scale on strictly positive ticks (requires >= 3 ticks to verify log spacing)
+    pos_log = [(c, math.log10(v)) for c, v in uniq if v > 0.0]
+    log_fit = _fit_linear_axis(pos_log) if len(pos_log) >= 3 else None
+    if log_fit is not None and log_fit[2] >= 0.995 and log_fit[3] >= 3:
+        if lin is None or lin[2] < 0.995 or log_fit[3] > lin[3]:
+            return (log_fit[0], log_fit[1], log_fit[2], log_fit[3], "log")
+
+    if lin is not None:
+        return (lin[0], lin[1], lin[2], lin[3], "linear")
+    return None
+
+
 def _rgb_tuple_255(color_float: Sequence[float] | None) -> tuple[int, int, int] | None:
-    if not color_float or len(color_float) < 3:
+    if not color_float:
+        return None
+    n = len(color_float)
+    if n == 1:
+        g = int(round(max(0.0, min(1.0, float(color_float[0]))) * 255))
+        return (g, g, g)
+    if n == 4:
+        c, m, y, k = [max(0.0, min(1.0, float(v))) for v in color_float[:4]]
+        r = int(round((1.0 - c) * (1.0 - k) * 255))
+        g = int(round((1.0 - m) * (1.0 - k) * 255))
+        b = int(round((1.0 - y) * (1.0 - k) * 255))
+        return (r, g, b)
+    if n < 3:
         return None
     return tuple(int(round(max(0.0, min(1.0, float(c))) * 255)) for c in color_float[:3])
 
@@ -388,6 +659,371 @@ def _is_neutral_or_white(rgb: tuple[int, int, int] | None) -> bool:
     return False
 
 
+def _cluster_coords(values: Sequence[float], tol: float = 1.2) -> list[float]:
+    if not values:
+        return []
+    ordered = sorted(values)
+    groups: list[list[float]] = [[ordered[0]]]
+    for v in ordered[1:]:
+        if v - groups[-1][-1] <= tol:
+            groups[-1].append(v)
+        else:
+            groups.append([v])
+    return [float(sum(g) / len(g)) for g in groups]
+
+
+def _extract_rects_from_drawing(d: dict[str, Any]) -> list[pymupdf.Rect]:
+    """Return rectangle(s) represented by a drawing (`op == 're'` or closed 3–5 line box)."""
+    items = d.get("items", [])
+    rect_items = [it[1] for it in items if it[0] == "re"]
+    if rect_items:
+        return rect_items
+    if len(items) in (3, 4, 5) and all(it[0] == "l" for it in items):
+        r = d.get("rect")
+        if r is None or r.width < 2.0 or r.height < 2.0:
+            return []
+        n_h = 0
+        n_v = 0
+        xs: list[float] = []
+        ys: list[float] = []
+        for _, p1, p2 in items:
+            if abs(p1.y - p2.y) <= 1.0:
+                if abs(p2.x - p1.x) >= 1.0:
+                    n_h += 1
+            elif abs(p1.x - p2.x) <= 1.0:
+                if abs(p2.y - p1.y) >= 1.0:
+                    n_v += 1
+            else:
+                return []
+            xs.extend([float(p1.x), float(p2.x)])
+            ys.extend([float(p1.y), float(p2.y)])
+        first_pt = items[0][1]
+        last_pt = items[-1][2]
+        is_closed = bool(d.get("closePath")) or math.hypot(first_pt.x - last_pt.x, first_pt.y - last_pt.y) <= 1.2
+        if is_closed and n_h >= 1 and n_v >= 1:
+            ux = _cluster_coords(xs, tol=1.2)
+            uy = _cluster_coords(ys, tol=1.2)
+            if len(ux) == 2 and len(uy) == 2:
+                return [pymupdf.Rect(ux[0], uy[0], ux[1], uy[1])]
+    return []
+
+
+def _sample_cubic_bezier(
+    p1: pymupdf.Point,
+    p2: pymupdf.Point,
+    p3: pymupdf.Point,
+    p4: pymupdf.Point,
+) -> list[tuple[float, float]]:
+    """Sample a cubic Bezier curve into an ordered polyline."""
+    ctrl_len = (
+        math.hypot(p2.x - p1.x, p2.y - p1.y)
+        + math.hypot(p3.x - p2.x, p3.y - p2.y)
+        + math.hypot(p4.x - p3.x, p4.y - p3.y)
+    )
+    n_steps = max(4, min(24, int(math.ceil(ctrl_len / 4.0))))
+    pts: list[tuple[float, float]] = []
+    for k in range(n_steps + 1):
+        t = k / n_steps
+        mt = 1.0 - t
+        x = (mt**3) * p1.x + 3.0 * (mt**2) * t * p2.x + 3.0 * mt * (t**2) * p3.x + (t**3) * p4.x
+        y = (mt**3) * p1.y + 3.0 * (mt**2) * t * p2.y + 3.0 * mt * (t**2) * p3.y + (t**3) * p4.y
+        pts.append((float(x), float(y)))
+    return pts
+
+
+def _extract_subpaths(items: Sequence[Any]) -> list[list[tuple[float, float]]]:
+    """Split drawing ``l`` and ``c`` items into connected ordered polylines."""
+    subpaths: list[list[tuple[float, float]]] = []
+    for it in items:
+        op = it[0]
+        if op == "l":
+            p1, p2 = it[1], it[2]
+            seg = [(float(p1.x), float(p1.y)), (float(p2.x), float(p2.y))]
+        elif op == "c":
+            seg = _sample_cubic_bezier(it[1], it[2], it[3], it[4])
+        else:
+            continue
+        if subpaths and math.hypot(subpaths[-1][-1][0] - seg[0][0], subpaths[-1][-1][1] - seg[0][1]) <= 1.5:
+            subpaths[-1].extend(seg[1:])
+        else:
+            subpaths.append(seg)
+    return subpaths
+
+
+def _merge_collinear_segments(
+    segs: list[tuple[float, float, float]],
+    coord_tol: float = 0.8,
+    gap_tol: float = 2.0,
+) -> list[tuple[float, float, float]]:
+    """Merge collinear touching/overlapping segments ``(fixed_coord, start, end)``."""
+    if not segs:
+        return []
+    ordered = sorted(segs, key=lambda s: (round(s[0], 1), s[1], s[2]))
+    merged: list[list[float]] = []
+    for coord, s0, s1 in ordered:
+        placed = False
+        for m in merged:
+            if abs(m[0] - coord) <= coord_tol and not (s1 + gap_tol < m[1] or s0 - gap_tol > m[2]):
+                m[0] = (m[0] + coord) / 2.0
+                m[1] = min(m[1], s0)
+                m[2] = max(m[2], s1)
+                placed = True
+                break
+        if not placed:
+            merged.append([coord, s0, s1])
+    return [(m[0], m[1], m[2]) for m in merged]
+
+
+def _extract_axis_tokens(
+    page: pymupdf.Page,
+    region: pymupdf.Rect,
+    drawings: Sequence[dict[str, Any]],
+    ax_left: float,
+    ax_top: float,
+    ax_right: float,
+    ax_bottom: float,
+) -> list[dict[str, Any]]:
+    """Extract horizontal text tokens with superscript power-of-10 merging and vector minus recovery."""
+    # 1. Collect tiny horizontal dark vector minus-sign glyphs outside the plot frame (excluding axis ticks)
+    minus_dashes: list[tuple[float, float, float, float]] = []
+    for d in drawings:
+        r = d.get("rect")
+        if r is None:
+            continue
+        if not (2.0 <= r.width <= 10.5 and r.height <= 2.4):
+            continue
+        if r.width / max(r.height, 0.1) < 2.2:
+            continue
+        fill_rgb = _rgb_tuple_255(d.get("fill"))
+        stroke_rgb = _rgb_tuple_255(d.get("color"))
+        is_dark = (fill_rgb is not None and max(fill_rgb) < 120) or (
+            stroke_rgb is not None and max(stroke_rgb) < 120
+        )
+        if not is_dark:
+            continue
+        # Skip axis tick marks that touch any plot spine
+        if (
+            abs(r.x1 - ax_left) <= 1.5
+            or abs(r.x0 - ax_left) <= 1.5
+            or abs(r.x0 - ax_right) <= 1.5
+            or abs(r.x1 - ax_right) <= 1.5
+            or abs(r.y0 - ax_bottom) <= 1.5
+            or abs(r.y1 - ax_top) <= 1.5
+        ):
+            continue
+        # Must lie outside the plot interior
+        cx = (r.x0 + r.x1) / 2.0
+        cy = (r.y0 + r.y1) / 2.0
+        if ax_left + 1.0 < cx < ax_right - 1.0 and ax_top + 1.0 < cy < ax_bottom - 1.0:
+            continue
+        minus_dashes.append((float(r.x0), float(r.y0), float(r.x1), float(r.y1)))
+
+    # 2. Extract horizontal text spans via dict; split multi-word spans via overlapping words
+    raw_words = page.get_text("words", clip=region)
+    tokens: list[dict[str, Any]] = []
+    text_dict = page.get_text("dict", clip=region)
+    for blk in text_dict.get("blocks", []):
+        if blk.get("type", 0) != 0:
+            continue
+        for line in blk.get("lines", []):
+            ldir = line.get("dir", (1.0, 0.0))
+            # Skip rotated vertical text (e.g., rotated Y-axis titles)
+            if abs(float(ldir[0])) < 0.7:
+                continue
+            for span in line.get("spans", []):
+                stext = _clean_utf8(str(span.get("text", ""))).strip()
+                if not stext:
+                    continue
+                sx0, sy0, sx1, sy1 = [float(v) for v in span["bbox"]]
+                ssize = float(span.get("size", 10.0))
+                parts = stext.split()
+                if len(parts) <= 1:
+                    tokens.append(
+                        {
+                            "x0": sx0,
+                            "y0": sy0,
+                            "x1": sx1,
+                            "y1": sy1,
+                            "cy_ref": (sy0 + sy1) / 2.0,
+                            "text": stext,
+                            "size": ssize,
+                        }
+                    )
+                else:
+                    matched_words = [
+                        w
+                        for w in raw_words
+                        if (w[0] + w[2]) / 2.0 >= sx0 - 1.5
+                        and (w[0] + w[2]) / 2.0 <= sx1 + 1.5
+                        and (w[1] + w[3]) / 2.0 >= sy0 - 2.0
+                        and (w[1] + w[3]) / 2.0 <= sy1 + 2.0
+                    ]
+                    if matched_words:
+                        for wx0, wy0, wx1, wy1, wtext, *_ in matched_words:
+                            wt = _clean_utf8(str(wtext)).strip()
+                            if wt:
+                                tokens.append(
+                                    {
+                                        "x0": float(wx0),
+                                        "y0": float(wy0),
+                                        "x1": float(wx1),
+                                        "y1": float(wy1),
+                                        "cy_ref": (float(wy0) + float(wy1)) / 2.0,
+                                        "text": wt,
+                                        "size": ssize,
+                                    }
+                                )
+                    else:
+                        tokens.append(
+                            {
+                                "x0": sx0,
+                                "y0": sy0,
+                                "x1": sx1,
+                                "y1": sy1,
+                                "cy_ref": (sy0 + sy1) / 2.0,
+                                "text": stext,
+                                "size": ssize,
+                            }
+                        )
+
+    # 3. Merge base-10 spans with raised smaller-font superscript exponent spans (e.g., matplotlib 10^-2, 10^3)
+    used_tok = [False] * len(tokens)
+    used_dash = [False] * len(minus_dashes)
+    merged_tokens: list[dict[str, Any]] = []
+
+    for i, tok in enumerate(tokens):
+        if used_tok[i]:
+            continue
+        t_norm = tok["text"].translate(_SIGN_MAP).strip()
+        if _BASE10_SPAN_RE.match(t_norm):
+            best_j: int | None = None
+            best_gap = 1e9
+            for j, cand in enumerate(tokens):
+                if j == i or used_tok[j]:
+                    continue
+                if cand["size"] >= tok["size"] * 0.88:
+                    continue
+                if cand["y1"] >= tok["y1"] - max(1.0, tok["size"] * 0.12):
+                    continue
+                if cand["y0"] > tok["y0"] + tok["size"] * 0.40:
+                    continue
+                gap = cand["x0"] - tok["x1"]
+                if not (-1.0 <= gap <= max(9.5, tok["size"] * 1.15)):
+                    continue
+                c_norm = cand["text"].translate(_SIGN_MAP).strip()
+                if not re.fullmatch(r"[+\-]?\d+", c_norm):
+                    continue
+                if gap < best_gap:
+                    best_gap = gap
+                    best_j = j
+            if best_j is not None:
+                exp_tok = tokens[best_j]
+                exp_str = exp_tok["text"].translate(_SIGN_MAP).strip()
+                if not exp_str.startswith(("+", "-")):
+                    # Look for a vector-drawn minus sign in the gap between "10" and the exponent
+                    for d_i, (dx0, dy0, dx1, dy1) in enumerate(minus_dashes):
+                        if used_dash[d_i]:
+                            continue
+                        dcy = (dy0 + dy1) / 2.0
+                        if (
+                            dx0 >= tok["x1"] - 1.0
+                            and dx1 <= exp_tok["x0"] + 1.2
+                            and exp_tok["y0"] - 1.5 <= dcy <= exp_tok["y1"] + 1.5
+                        ):
+                            exp_str = "-" + exp_str
+                            used_dash[d_i] = True
+                            break
+                used_tok[i] = True
+                used_tok[best_j] = True
+                merged_tokens.append(
+                    {
+                        "x0": tok["x0"],
+                        "y0": min(tok["y0"], exp_tok["y0"]),
+                        "x1": exp_tok["x1"],
+                        "y1": max(tok["y1"], exp_tok["y1"]),
+                        "cy_ref": tok["cy_ref"],
+                        "text": f"{t_norm}^{exp_str}",
+                        "size": tok["size"],
+                    }
+                )
+                continue
+
+    for i, tok in enumerate(tokens):
+        if not used_tok[i]:
+            merged_tokens.append(dict(tok))
+
+    # 4. Recover vector-drawn minus signs immediately left of positive numeric tokens (e.g., matplotlib -20)
+    for tok in merged_tokens:
+        t_norm = tok["text"].translate(_SIGN_MAP).strip()
+        if t_norm.startswith(("+", "-")):
+            continue
+        num = _parse_number(t_norm)
+        if num is None or num <= 0.0:
+            continue
+        h = max(1.0, tok["y1"] - tok["y0"])
+        max_gap = max(6.5, tok["size"] * 0.85)
+        for d_i, (dx0, dy0, dx1, dy1) in enumerate(minus_dashes):
+            if used_dash[d_i]:
+                continue
+            dcy = (dy0 + dy1) / 2.0
+            if (
+                tok["x0"] - max_gap <= dx1 <= tok["x0"] + 1.2
+                and tok["y0"] + 0.12 * h <= dcy <= tok["y1"] - 0.12 * h
+            ):
+                tok["text"] = "-" + tok["text"]
+                tok["x0"] = min(tok["x0"], dx0)
+                used_dash[d_i] = True
+                break
+
+    return merged_tokens
+
+
+def _group_category_labels(
+    raw_items: list[tuple[float, float, float, float, str]],
+    axis: str,
+) -> list[tuple[float, str]]:
+    """Group adjacent word tokens into clean category labels for categorical X or Y axes."""
+    if not raw_items:
+        return []
+    if axis == "y":
+        # Group tokens on the same horizontal row (same Y center within 4 pt) into one label
+        ordered = sorted(raw_items, key=lambda it: ((it[1] + it[3]) / 2.0, it[0]))
+        rows: list[list[tuple[float, float, float, float, str]]] = []
+        for it in ordered:
+            cy = (it[1] + it[3]) / 2.0
+            if rows and abs(cy - float(np.mean([(r[1] + r[3]) / 2.0 for r in rows[-1]]))) <= 4.5:
+                rows[-1].append(it)
+            else:
+                rows.append([it])
+        out: list[tuple[float, str]] = []
+        for row in rows:
+            row.sort(key=lambda r: r[0])
+            text = " ".join(r[4] for r in row).strip()
+            cy = float(np.mean([(r[1] + r[3]) / 2.0 for r in row]))
+            if text and len(text) <= 48:
+                out.append((cy, text))
+        return out
+
+    # axis == "x": keep only the row closest to the X axis when an axis title sits below tick labels
+    ordered = sorted(raw_items, key=lambda it: (it[1], it[0]))
+    min_y0 = ordered[0][1]
+    near_row = [it for it in ordered if it[1] <= min_y0 + 9.0]
+    near_row.sort(key=lambda it: it[0])
+    groups: list[list[tuple[float, float, float, float, str]]] = []
+    for it in near_row:
+        if groups and it[0] - groups[-1][-1][2] <= 0.8:
+            groups[-1].append(it)
+        else:
+            groups.append([it])
+    out_x: list[tuple[float, str]] = []
+    for grp in groups:
+        text = " ".join(g[4] for g in grp).strip()
+        cx = (grp[0][0] + grp[-1][2]) / 2.0
+        if text and len(text) <= 36:
+            out_x.append((cx, text))
+    return out_x
+
+
 def extract_pdf_vector_plot(
     pdf_path: str | Path,
     page_number: int,
@@ -398,8 +1034,10 @@ def extract_pdf_vector_plot(
 ) -> dict[str, Any]:
     """Extract publication-grade curve and bar+error-bar data directly from a vector PDF plot.
 
-    Uses PDF vector geometry + embedded tick-label text to calibrate axes automatically
-    (requires linear tick regression R^2 >= 0.995) and reads exact vector vertices / bar heights.
+    Uses PDF vector geometry + embedded tick-label text to calibrate linear or log10 axes
+    automatically (requires tick regression R^2 >= 0.995) and reads exact vector vertices
+    (including cubic Beziers and monochrome curves) and vertical/horizontal bar heights
+    (colored, grayscale, black, white, or outlined) with single/compound/colored error bars.
     Falls back cleanly with ``success=False`` on raster/scanned PDFs.
     """
     src = Path(pdf_path)
@@ -426,45 +1064,108 @@ def extract_pdf_vector_plot(
             for d in page.get_drawings()
             if d.get("rect") is not None and _rect_overlaps(d["rect"], region)
         ]
-        if len(drawings) < 4:
+        if len(drawings) < 2:
             return {
                 "success": False,
                 "is_vector": False,
                 "reason": "Too few vector paths detected; use raster image calibration workflow.",
             }
 
-        # 1. Detect axis box from long horizontal & vertical dark axis lines (or non-full-page plot box rect)
+        def _is_opaque(opacity: Any, min_alpha: float) -> bool:
+            if opacity is None:
+                return True
+            try:
+                return float(opacity) >= min_alpha
+            except (TypeError, ValueError):
+                return True
+
+        # 1. Detect axis box from stroked lines, filled thin rectangles/polygons (Origin/Illustrator/CorelDraw),
+        #    or non-full-page plot box rectangles (midpoints must lie inside `region` to avoid neighboring panels)
         h_segs: list[tuple[float, float, float]] = []  # (y, x0, x1)
         v_segs: list[tuple[float, float, float]] = []  # (x, y0, y1)
         fallback_h: list[tuple[float, float, float]] = []
         fallback_v: list[tuple[float, float, float]] = []
+
+        def _h_in_region(y: float, x0: float, x1: float) -> bool:
+            return region.contains(pymupdf.Point((x0 + x1) / 2.0, y))
+
+        def _v_in_region(x: float, y0: float, y1: float) -> bool:
+            return region.contains(pymupdf.Point(x, (y0 + y1) / 2.0))
+
         for d in drawings:
-            stroke = _rgb_tuple_255(d.get("color"))
-            is_dark_stroke = stroke is not None and max(stroke) < 110
+            stroke = _rgb_tuple_255(d.get("color")) if _is_opaque(d.get("stroke_opacity"), 0.25) else None
+            fill = _rgb_tuple_255(d.get("fill")) if _is_opaque(d.get("fill_opacity"), 0.25) else None
+            is_dark_stroke = stroke is not None and max(stroke) < 120
+            is_gray_stroke = (
+                stroke is not None
+                and not is_dark_stroke
+                and max(stroke) < 205
+                and (max(stroke) - min(stroke)) < 20
+            )
+            is_dark_fill = fill is not None and max(fill) < 120
+            is_gray_fill = (
+                fill is not None
+                and not is_dark_fill
+                and max(fill) < 205
+                and (max(fill) - min(fill)) < 20
+            )
+
+            r_draw = d.get("rect")
+            has_re = False
             for item in d.get("items", []):
                 op = item[0]
-                if op == "l" and is_dark_stroke:
+                if op == "l" and (is_dark_stroke or is_gray_stroke):
                     p1, p2 = item[1], item[2]
-                    if abs(p1.y - p2.y) <= 1.2 and abs(p2.x - p1.x) >= region.width * 0.25:
-                        h_segs.append(((p1.y + p2.y) / 2.0, min(p1.x, p2.x), max(p1.x, p2.x)))
-                    elif abs(p1.x - p2.x) <= 1.2 and abs(p2.y - p1.y) >= region.height * 0.20:
-                        v_segs.append(((p1.x + p2.x) / 2.0, min(p1.y, p2.y), max(p1.y, p2.y)))
+                    if abs(p1.y - p2.y) <= 1.2 and abs(p2.x - p1.x) >= region.width * 0.20:
+                        seg_h = ((p1.y + p2.y) / 2.0, min(p1.x, p2.x), max(p1.x, p2.x))
+                        if _h_in_region(*seg_h):
+                            (h_segs if is_dark_stroke else fallback_h).append(seg_h)
+                    elif abs(p1.x - p2.x) <= 1.2 and abs(p2.y - p1.y) >= region.height * 0.18:
+                        seg_v = ((p1.x + p2.x) / 2.0, min(p1.y, p2.y), max(p1.y, p2.y))
+                        if _v_in_region(*seg_v):
+                            (v_segs if is_dark_stroke else fallback_v).append(seg_v)
                 elif op == "re":
+                    has_re = True
                     rr = item[1]
                     # Skip full-page / full-region canvas background rectangles
                     if rr.width >= region.width * 0.94 and rr.height >= region.height * 0.94:
                         continue
+                    # Thin filled rectangle axes (Origin / CorelDraw / Illustrator)
+                    if is_dark_fill or is_gray_fill:
+                        if rr.height <= 3.0 and rr.width >= region.width * 0.20:
+                            seg_h = ((rr.y0 + rr.y1) / 2.0, rr.x0, rr.x1)
+                            if _h_in_region(*seg_h):
+                                (h_segs if is_dark_fill else fallback_h).append(seg_h)
+                            continue
+                        if rr.width <= 3.0 and rr.height >= region.height * 0.18:
+                            seg_v = ((rr.x0 + rr.x1) / 2.0, rr.y0, rr.y1)
+                            if _v_in_region(*seg_v):
+                                (v_segs if is_dark_fill else fallback_v).append(seg_v)
+                            continue
                     if rr.width >= region.width * 0.25 and rr.height >= region.height * 0.20:
+                        if not region.contains(pymupdf.Point((rr.x0 + rr.x1) / 2.0, (rr.y0 + rr.y1) / 2.0)):
+                            continue
                         if is_dark_stroke:
                             h_segs.append((rr.y0, rr.x0, rr.x1))
                             h_segs.append((rr.y1, rr.x0, rr.x1))
                             v_segs.append((rr.x0, rr.y0, rr.y1))
                             v_segs.append((rr.x1, rr.y0, rr.y1))
-                        elif d.get("fill") is not None:
+                        elif is_gray_stroke or fill is not None:
                             fallback_h.append((rr.y0, rr.x0, rr.x1))
                             fallback_h.append((rr.y1, rr.x0, rr.x1))
                             fallback_v.append((rr.x0, rr.y0, rr.y1))
                             fallback_v.append((rr.x1, rr.y0, rr.y1))
+
+            # Thin filled closed polygon axes (e.g., 4-line filled rects in Illustrator/CNKI PDFs)
+            if not has_re and r_draw is not None and (is_dark_fill or is_gray_fill):
+                if r_draw.height <= 3.0 and r_draw.width >= region.width * 0.20:
+                    seg_h = ((r_draw.y0 + r_draw.y1) / 2.0, r_draw.x0, r_draw.x1)
+                    if _h_in_region(*seg_h):
+                        (h_segs if is_dark_fill else fallback_h).append(seg_h)
+                elif r_draw.width <= 3.0 and r_draw.height >= region.height * 0.18:
+                    seg_v = ((r_draw.x0 + r_draw.x1) / 2.0, r_draw.y0, r_draw.y1)
+                    if _v_in_region(*seg_v):
+                        (v_segs if is_dark_fill else fallback_v).append(seg_v)
 
         if not h_segs:
             h_segs = fallback_h
@@ -478,11 +1179,47 @@ def extract_pdf_vector_plot(
                 "reason": "Could not detect vector axis lines; fall back to prepare_calibration_view.",
             }
 
-        # Pick longest bottom horizontal axis and longest left vertical axis
-        bottom_seg = max(h_segs, key=lambda s: ((s[2] - s[1]), s[0]))
-        left_seg = max(v_segs, key=lambda s: ((s[2] - s[1]), -s[0]))
-        ax_bottom, ax_left, ax_right = bottom_seg[0], min(bottom_seg[1], left_seg[0]), bottom_seg[2]
-        ax_top = left_seg[1]
+        # Merge collinear broken/segmented axis spines (e.g., broken X axes with a small gap)
+        h_segs = _merge_collinear_segments(h_segs, coord_tol=1.5, gap_tol=12.0)
+        v_segs = _merge_collinear_segments(v_segs, coord_tol=1.5, gap_tol=12.0)
+
+        # Prefer intersecting (H, V) spine pairs to ignore stray header rules or neighboring panels
+        paired: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+        for hs in h_segs:
+            hy, hx0, hx1 = hs
+            for vs in v_segs:
+                vx, vy0, vy1 = vs
+                if hx0 - 6.0 <= vx <= hx0 + 6.0 and vy0 - 6.0 <= hy <= vy1 + 6.0:
+                    paired.append((hs, vs))
+        if paired:
+            h_pick, left_seg = max(
+                paired,
+                key=lambda pair: (
+                    (pair[0][2] - pair[0][1]) + (pair[1][2] - pair[1][1]),
+                    pair[0][0],
+                    -pair[1][0],
+                ),
+            )
+            ax_left = left_seg[0]
+            ax_right = h_pick[2]
+            if abs(h_pick[0] - left_seg[1]) <= 6.0:
+                # Top-left L-axis (e.g., soil depth profiles with X axis at top)
+                ax_top = h_pick[0]
+                ax_bottom = left_seg[2]
+            elif abs(h_pick[0] - left_seg[2]) <= 6.0:
+                # Standard bottom-left L-axis
+                ax_top = left_seg[1]
+                ax_bottom = h_pick[0]
+            else:
+                # Midline y=0 horizontal axis intersecting vertical spine
+                ax_top = left_seg[1]
+                ax_bottom = left_seg[2]
+        else:
+            bottom_seg = max(h_segs, key=lambda s: ((s[2] - s[1]), s[0]))
+            left_seg = max(v_segs, key=lambda s: ((s[2] - s[1]), -s[0]))
+            ax_bottom, ax_left, ax_right = bottom_seg[0], min(bottom_seg[1], left_seg[0]), bottom_seg[2]
+            ax_top = left_seg[1]
+
         if ax_right <= ax_left + 30 or ax_bottom <= ax_top + 30:
             return {
                 "success": False,
@@ -490,48 +1227,116 @@ def extract_pdf_vector_plot(
                 "reason": "Detected vector axis frame is degenerate; fall back to visual calibration.",
             }
 
-        # 2. Extract numeric tick labels near bottom X axis and left Y axis
-        words = page.get_text("words", clip=region)
-        x_tick_pairs: list[tuple[float, float]] = []
-        y_tick_pairs: list[tuple[float, float]] = []
-        x_cat_labels: list[tuple[float, str]] = []
+        # 2. Extract numeric & category tick labels (supports 10^n, superscripts, %, commas, vector minus signs)
+        tokens = _extract_axis_tokens(page, region, drawings, ax_left, ax_top, ax_right, ax_bottom)
+        x_tick_bottom: list[tuple[float, float, float]] = []
+        x_tick_top: list[tuple[float, float, float]] = []
+        y_tick_left: list[tuple[float, float, float]] = []
+        y_tick_right: list[tuple[float, float, float]] = []
+        x_cat_raw: list[tuple[float, float, float, float, str]] = []
+        y_cat_raw: list[tuple[float, float, float, float, str]] = []
 
-        for wx0, wy0, wx1, wy1, text, *_ in words:
-            cx = (wx0 + wx1) / 2.0
-            cy = (wy0 + wy1) / 2.0
+        for tok in tokens:
+            tx0, ty0, tx1, ty1 = tok["x0"], tok["y0"], tok["x1"], tok["y1"]
+            text = tok["text"]
+            cx = (tx0 + tx1) / 2.0
+            cy = tok["cy_ref"]
             num = _parse_number(text)
-            # X-axis labels lie just below ax_bottom within horizontal plot span
-            if ax_bottom - 2.0 <= wy0 <= ax_bottom + 26.0 and ax_left - 18.0 <= cx <= ax_right + 18.0:
-                if num is not None:
-                    x_tick_pairs.append((cx, num))
-                elif len(text) <= 24:
-                    x_cat_labels.append((cx, text))
-            # Y-axis labels lie just left of ax_left within vertical plot span
-            if ax_left - 55.0 <= wx1 <= ax_left + 2.0 and ax_top - 12.0 <= cy <= ax_bottom + 12.0:
-                if num is not None:
-                    y_tick_pairs.append((cy, num))
 
-        y_fit = _fit_linear_axis(y_tick_pairs)
-        x_fit = _fit_linear_axis(x_tick_pairs) if len(x_tick_pairs) >= 2 else None
+            # Bottom X-axis labels (strictly below ax_bottom so Y=0 ticks at the corner never bleed into X)
+            if (
+                cy > ax_bottom + 1.0
+                and ax_bottom - 2.0 <= ty0 <= ax_bottom + 26.0
+                and ax_left - 18.0 <= cx <= ax_right + 18.0
+            ):
+                if num is not None:
+                    x_tick_bottom.append((cx, num, abs(ty0 - ax_bottom)))
+                elif len(text) <= 28:
+                    x_cat_raw.append((tx0, ty0, tx1, ty1, text))
+            # Top X-axis labels (e.g., soil depth profiles)
+            if (
+                cy < ax_top - 1.0
+                and ax_top - 26.0 <= ty1 <= ax_top + 2.0
+                and ax_left - 18.0 <= cx <= ax_right + 18.0
+            ):
+                if num is not None:
+                    x_tick_top.append((cx, num, abs(ax_top - ty1)))
+            # Left Y-axis labels (strictly left of ax_left & not below ax_bottom so X=0 ticks never bleed into Y)
+            if (
+                cx < ax_left - 1.5
+                and ax_left - 130.0 <= tx1 <= ax_left + 1.5
+                and ax_top - 8.0 <= cy <= ax_bottom + 8.0
+                and ty0 < ax_bottom + 1.0
+            ):
+                if num is not None and tx1 >= ax_left - 60.0:
+                    y_tick_left.append((cy, num, abs(ax_left - tx1)))
+                elif num is None and len(text) <= 32:
+                    y_cat_raw.append((tx0, ty0, tx1, ty1, text))
+            # Right Y-axis labels (fallback)
+            if (
+                cx > ax_right + 1.5
+                and ax_right - 1.5 <= tx0 <= ax_right + 60.0
+                and ax_top - 8.0 <= cy <= ax_bottom + 8.0
+                and ty0 < ax_bottom + 1.0
+            ):
+                if num is not None:
+                    y_tick_right.append((cy, num, abs(tx0 - ax_right)))
 
+        x_cat_labels = _group_category_labels(x_cat_raw, axis="x")
+        # Keep only left-Y category rows whose rightmost token sits reasonably close to ax_left
+        y_cat_filtered = [it for it in y_cat_raw if it[2] <= ax_left + 3.0]
+        y_cat_labels = _group_category_labels(y_cat_filtered, axis="y")
+
+        y_fit = _fit_axis_auto(y_tick_left)
         if y_fit is None or y_fit[2] < 0.995:
+            y_fit_r = _fit_axis_auto(y_tick_right)
+            if y_fit_r is not None and y_fit_r[2] >= 0.995:
+                y_fit = y_fit_r
+
+        x_fit = _fit_axis_auto(x_tick_bottom)
+        if x_fit is None or x_fit[2] < 0.995:
+            x_fit_t = _fit_axis_auto(x_tick_top)
+            if x_fit_t is not None and x_fit_t[2] >= 0.995:
+                x_fit = x_fit_t
+
+        y_is_numeric = y_fit is not None and y_fit[2] >= 0.995
+        x_is_numeric = x_fit is not None and x_fit[2] >= 0.995
+
+        if not y_is_numeric and not x_is_numeric:
             return {
                 "success": False,
                 "is_vector": True,
-                "reason": f"Y-axis vector tick fit insufficient (ticks={len(y_tick_pairs)}, fit={y_fit}); fall back to visual calibration.",
+                "reason": (
+                    f"Vector tick fit insufficient on both axes "
+                    f"(y_ticks={len(y_tick_left)}, y_fit={y_fit}; x_ticks={len(x_tick_bottom)}, x_fit={x_fit}); "
+                    "fall back to visual calibration."
+                ),
             }
 
-        y_slope, y_intercept, y_r2, y_n = y_fit
-        y_data_max = y_slope * ax_top + y_intercept
-        y_data_min = y_slope * ax_bottom + y_intercept
-
-        if x_fit is not None and x_fit[2] >= 0.995:
-            x_slope, x_intercept, x_r2, x_n = x_fit
-            x_data_min = x_slope * ax_left + x_intercept
-            x_data_max = x_slope * ax_right + x_intercept
+        if y_is_numeric:
+            assert y_fit is not None
+            y_slope, y_intercept, y_r2, y_n, y_scale = y_fit
+            if y_scale == "log":
+                y_data_max = 10.0 ** (y_slope * ax_top + y_intercept)
+                y_data_min = 10.0 ** (y_slope * ax_bottom + y_intercept)
+            else:
+                y_data_max = y_slope * ax_top + y_intercept
+                y_data_min = y_slope * ax_bottom + y_intercept
         else:
-            # Categorical X axis (e.g. bar charts): map plot span to 0..1 index coordinate
-            x_r2, x_n = None, 0
+            y_r2, y_n, y_scale = None, 0, "linear"
+            y_data_min, y_data_max = 0.0, 1.0
+
+        if x_is_numeric:
+            assert x_fit is not None
+            x_slope, x_intercept, x_r2, x_n, x_scale = x_fit
+            if x_scale == "log":
+                x_data_min = 10.0 ** (x_slope * ax_left + x_intercept)
+                x_data_max = 10.0 ** (x_slope * ax_right + x_intercept)
+            else:
+                x_data_min = x_slope * ax_left + x_intercept
+                x_data_max = x_slope * ax_right + x_intercept
+        else:
+            x_r2, x_n, x_scale = None, 0, "linear"
             x_data_min, x_data_max = 0.0, 1.0
 
         pts_calib = AxisCalibration(
@@ -543,47 +1348,181 @@ def extract_pdf_vector_plot(
             x_data_max=x_data_max,
             y_data_min=y_data_min,
             y_data_max=y_data_max,
+            x_scale=x_scale,
+            y_scale=y_scale,
         )
 
-        # 3. Collect vector bars (filled rectangles inside plot), error bars (vertical dark strokes), and curves (multi-vertex colored paths)
-        plot_rect = pymupdf.Rect(ax_left - 2.0, ax_top - 2.0, ax_right + 2.0, ax_bottom + 2.0)
-        vec_bars: list[dict[str, Any]] = []
-        vec_err_lines: list[tuple[float, float, float]] = []  # (x, y_top, y_bot)
-        vec_curves: list[dict[str, Any]] = []
+        # 3. Collect vector bars (colored/grayscale/black/white/outlined, vertical or horizontal),
+        #    error bars (single, compound T-cap, batched, colored), and curves (straight/Bezier, colored/monochrome)
+        plot_w = ax_right - ax_left
+        plot_h = ax_bottom - ax_top
+        plot_rect = pymupdf.Rect(ax_left - 2.5, ax_top - 2.5, ax_right + 2.5, ax_bottom + 2.5)
 
-        # Map baseline y=0 in PDF points if 0 lies inside range
-        _, zero_y_pt = pts_calib.data_to_pixel(x_data_min, 0.0)
-        zero_y_pt = float(np.clip(zero_y_pt, ax_top, ax_bottom))
+        if y_is_numeric and y_scale == "linear":
+            _, zy = pts_calib.data_to_pixel(x_data_min, 0.0)
+            zero_y_pt = float(np.clip(float(zy), ax_top, ax_bottom))
+        else:
+            zero_y_pt = ax_bottom
 
-        for d in drawings:
+        if x_is_numeric and x_scale == "linear":
+            zx, _ = pts_calib.data_to_pixel(0.0, y_data_min)
+            zero_x_pt = float(np.clip(float(zx), ax_left, ax_right))
+        else:
+            zero_x_pt = ax_left
+
+        # Pre-collect opaque dark/colored 1-line segments to recognize white bars framed by separate border strokes
+        wall_h_strokes: list[tuple[float, float, float, int]] = []  # (y, x0, x1, d_idx)
+        wall_v_strokes: list[tuple[float, float, float, int]] = []  # (x, y0, y1, d_idx)
+        for d_idx, d in enumerate(drawings):
+            s_rgb = _rgb_tuple_255(d.get("color")) if _is_opaque(d.get("stroke_opacity"), 0.25) else None
+            if s_rgb is None or min(s_rgb) >= 240:
+                continue
+            its = d.get("items", [])
+            if len(its) == 1 and its[0][0] == "l":
+                p1, p2 = its[0][1], its[0][2]
+                if abs(p1.y - p2.y) <= 1.0 and abs(p2.x - p1.x) >= 2.5:
+                    wall_h_strokes.append(((p1.y + p2.y) / 2.0, min(p1.x, p2.x), max(p1.x, p2.x), d_idx))
+                elif abs(p1.x - p2.x) <= 1.0 and abs(p2.y - p1.y) >= 2.5:
+                    wall_v_strokes.append(((p1.x + p2.x) / 2.0, min(p1.y, p2.y), max(p1.y, p2.y), d_idx))
+
+        def _matching_wall_strokes(rr: pymupdf.Rect, orientation: str) -> set[int]:
+            """Check if separate dark/colored 1-line strokes frame >= 2 non-baseline walls of ``rr``."""
+            hit_indices: set[int] = set()
+            edges_hit = 0
+            # Top edge
+            for wy, wx0, wx1, idx in wall_h_strokes:
+                if abs(wy - rr.y0) <= 1.5 and min(wx1, rr.x1) - max(wx0, rr.x0) >= max(2.0, rr.width * 0.75):
+                    hit_indices.add(idx)
+                    edges_hit += 1
+                    break
+            # Bottom edge (matters for horizontal bars)
+            if orientation == "horizontal":
+                for wy, wx0, wx1, idx in wall_h_strokes:
+                    if abs(wy - rr.y1) <= 1.5 and min(wx1, rr.x1) - max(wx0, rr.x0) >= max(2.0, rr.width * 0.75):
+                        hit_indices.add(idx)
+                        edges_hit += 1
+                        break
+            # Left edge
+            for wx, wy0, wy1, idx in wall_v_strokes:
+                if abs(wx - rr.x0) <= 1.5 and min(wy1, rr.y1) - max(wy0, rr.y0) >= max(2.0, rr.height * 0.75):
+                    hit_indices.add(idx)
+                    edges_hit += 1
+                    break
+            # Right edge
+            for wx, wy0, wy1, idx in wall_v_strokes:
+                if abs(wx - rr.x1) <= 1.5 and min(wy1, rr.y1) - max(wy0, rr.y0) >= max(2.0, rr.height * 0.75):
+                    hit_indices.add(idx)
+                    edges_hit += 1
+                    break
+            return hit_indices if edges_hit >= 2 else set()
+
+        # Pass 1: Collect candidate bar rectangles (merge separate fill & stroke drawings at the same box)
+        raw_v_bars: list[dict[str, Any]] = []
+        raw_h_bars: list[dict[str, Any]] = []
+
+        def _merge_bar_candidate(
+            pool: list[dict[str, Any]],
+            rr: pymupdf.Rect,
+            fill_rgb: tuple[int, int, int] | None,
+            stroke_rgb: tuple[int, int, int] | None,
+            d_idx: int,
+        ) -> None:
+            for existing in pool:
+                er: pymupdf.Rect = existing["rect"]
+                if (
+                    abs(er.x0 - rr.x0) <= 1.5
+                    and abs(er.y0 - rr.y0) <= 1.5
+                    and abs(er.x1 - rr.x1) <= 1.5
+                    and abs(er.y1 - rr.y1) <= 1.5
+                ):
+                    if existing["fill_rgb"] is None and fill_rgb is not None:
+                        existing["fill_rgb"] = fill_rgb
+                    if existing["stroke_rgb"] is None and stroke_rgb is not None:
+                        existing["stroke_rgb"] = stroke_rgb
+                    existing["drawing_indices"].add(d_idx)
+                    return
+            pool.append(
+                {
+                    "rect": rr,
+                    "fill_rgb": fill_rgb,
+                    "stroke_rgb": stroke_rgb,
+                    "drawing_indices": {d_idx},
+                }
+            )
+
+        base_tol = 2.5 if (x_is_numeric and y_is_numeric) else 4.0
+        for d_idx, d in enumerate(drawings):
             r = d.get("rect")
             if r is None or not plot_rect.contains(pymupdf.Point((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0)):
                 continue
-            fill_rgb = _rgb_tuple_255(d.get("fill"))
-            stroke_rgb = _rgb_tuple_255(d.get("color"))
-            items = d.get("items", [])
+            fill_rgb = _rgb_tuple_255(d.get("fill")) if _is_opaque(d.get("fill_opacity"), 0.20) else None
+            stroke_rgb = _rgb_tuple_255(d.get("color")) if _is_opaque(d.get("stroke_opacity"), 0.25) else None
+            if fill_rgb is None and stroke_rgb is None:
+                continue
+            rect_items = _extract_rects_from_drawing(d)
+            if not rect_items:
+                continue
+            for rr in rect_items:
+                # Never confuse the plot frame or full-plot background rectangle with a bar
+                if rr.width >= plot_w * 0.85 and rr.height >= plot_h * 0.85:
+                    continue
+                if not plot_rect.contains(pymupdf.Point((rr.x0 + rr.x1) / 2.0, (rr.y0 + rr.y1) / 2.0)):
+                    continue
+                # Ignore tiny square scatter markers sitting close to an axis on 2D numeric plots
+                is_tiny_marker = (
+                    x_is_numeric
+                    and y_is_numeric
+                    and rr.width <= 8.0
+                    and rr.height <= 8.0
+                    and 0.65 <= (rr.width / max(rr.height, 0.1)) <= 1.5
+                )
+                if y_is_numeric:
+                    if 3.0 <= rr.width < plot_w * 0.45 and 2.0 <= rr.height <= plot_h * 1.02:
+                        v_dist = min(abs(rr.y1 - ax_bottom), abs(rr.y1 - zero_y_pt), abs(rr.y0 - zero_y_pt))
+                        if v_dist <= (1.0 if is_tiny_marker else base_tol):
+                            _merge_bar_candidate(raw_v_bars, rr, fill_rgb, stroke_rgb, d_idx)
+                if x_is_numeric:
+                    if 3.0 <= rr.height < plot_h * 0.45 and 2.0 <= rr.width <= plot_w * 1.02:
+                        h_dist = min(abs(rr.x0 - ax_left), abs(rr.x0 - zero_x_pt), abs(rr.x1 - zero_x_pt))
+                        if h_dist <= (1.0 if is_tiny_marker else base_tol):
+                            _merge_bar_candidate(raw_h_bars, rr, fill_rgb, stroke_rgb, d_idx)
 
-            # A. Filled bar rectangle
-            if fill_rgb is not None and not _is_neutral_or_white(fill_rgb):
-                rect_items = [it[1] for it in items if it[0] == "re"]
-                # Also handle 4-line closed rectangle paths emitted by matplotlib/ggplot2
-                if not rect_items and len(items) in (4, 5) and all(it[0] == "l" for it in items):
-                    if r.width >= 4.0 and r.height >= 4.0 and r.width < plot_rect.width * 0.45:
-                        rect_items = [r]
-                for rr in rect_items:
-                    if rr.width < 4.0 or rr.height < 4.0 or rr.width > plot_rect.width * 0.45:
+        def _finalize_bars(pool: list[dict[str, Any]], orientation: str) -> tuple[list[dict[str, Any]], set[int]]:
+            out: list[dict[str, Any]] = []
+            used_d: set[int] = set()
+            for cand in pool:
+                rr: pymupdf.Rect = cand["rect"]
+                fill_rgb = cand["fill_rgb"]
+                stroke_rgb = cand["stroke_rgb"]
+                has_visible_stroke = stroke_rgb is not None and min(stroke_rgb) < 240
+                is_white_fill = fill_rgb is not None and min(fill_rgb) >= 245
+                wall_hits: set[int] = set()
+                if is_white_fill and not has_visible_stroke:
+                    # Recognize white bars outlined by separate 1-line border strokes (Origin/SigmaPlot)
+                    wall_hits = _matching_wall_strokes(rr, orientation)
+                    if not wall_hits:
                         continue
-                    # Bar must anchor near axis bottom or zero baseline
-                    touches_base = min(abs(rr.y1 - ax_bottom), abs(rr.y1 - zero_y_pt), abs(rr.y0 - zero_y_pt)) <= 4.0
-                    if not touches_base:
-                        continue
+                if fill_rgb is None and not has_visible_stroke:
+                    continue
+                if fill_rgb is not None:
+                    rep_rgb = fill_rgb
+                elif stroke_rgb is not None and (max(stroke_rgb) - min(stroke_rgb)) >= 25:
+                    rep_rgb = stroke_rgb
+                else:
+                    # Hollow black/gray-outlined bar -> represent as white so it stays distinct from solid black/gray
+                    rep_rgb = (255, 255, 255)
+
+                used_d.update(cand["drawing_indices"])
+                used_d.update(wall_hits)
+                if orientation == "vertical":
                     cx = (rr.x0 + rr.x1) / 2.0
                     tip_y = rr.y0 if abs(rr.y0 - zero_y_pt) >= abs(rr.y1 - zero_y_pt) else rr.y1
                     xv, yv = pts_calib.pixel_to_data(cx, tip_y)
-                    vec_bars.append(
+                    out.append(
                         {
-                            "color_rgb": list(fill_rgb),
-                            "color_hex": f"#{fill_rgb[0]:02x}{fill_rgb[1]:02x}{fill_rgb[2]:02x}",
+                            "orientation": "vertical",
+                            "color_rgb": list(rep_rgb),
+                            "color_hex": f"#{rep_rgb[0]:02x}{rep_rgb[1]:02x}{rep_rgb[2]:02x}",
                             "x_pt": cx,
                             "tip_y_pt": tip_y,
                             "rect_pts": [rr.x0, rr.y0, rr.x1, rr.y1],
@@ -591,80 +1530,476 @@ def extract_pdf_vector_plot(
                             "value": float(yv),
                         }
                     )
+                else:
+                    cy = (rr.y0 + rr.y1) / 2.0
+                    tip_x = rr.x1 if abs(rr.x1 - zero_x_pt) >= abs(rr.x0 - zero_x_pt) else rr.x0
+                    xv, yv = pts_calib.pixel_to_data(tip_x, cy)
+                    out.append(
+                        {
+                            "orientation": "horizontal",
+                            "color_rgb": list(rep_rgb),
+                            "color_hex": f"#{rep_rgb[0]:02x}{rep_rgb[1]:02x}{rep_rgb[2]:02x}",
+                            "y_pt": cy,
+                            "tip_x_pt": tip_x,
+                            "rect_pts": [rr.x0, rr.y0, rr.x1, rr.y1],
+                            "y": float(yv),
+                            "value": float(xv),
+                        }
+                    )
+            return out, used_d
+
+        v_bars_cand, v_bar_d = _finalize_bars(raw_v_bars, "vertical")
+        h_bars_cand, h_bar_d = _finalize_bars(raw_h_bars, "horizontal")
+
+        bar_orientation: str | None = None
+        vec_bars: list[dict[str, Any]] = []
+        bar_drawing_indices: set[int] = set()
+        if y_is_numeric and not x_is_numeric:
+            vec_bars, bar_drawing_indices = v_bars_cand, v_bar_d
+            bar_orientation = "vertical" if vec_bars else None
+        elif x_is_numeric and not y_is_numeric:
+            vec_bars, bar_drawing_indices = h_bars_cand, h_bar_d
+            bar_orientation = "horizontal" if vec_bars else None
+        else:
+            if v_bars_cand and (len(v_bars_cand) >= len(h_bars_cand)):
+                vec_bars, bar_drawing_indices = v_bars_cand, v_bar_d
+                bar_orientation = "vertical"
+            elif h_bars_cand:
+                vec_bars, bar_drawing_indices = h_bars_cand, h_bar_d
+                bar_orientation = "horizontal"
+
+        bar_rects = [pymupdf.Rect(*b["rect_pts"]) for b in vec_bars]
+
+        # Pass 2: Collect error-bar stems (single-segment, compound T-cap, batched, colored, and filled thin capsules;
+        #         vertical & horizontal; supports short sub-3pt stems >= 0.8 pt)
+        vec_v_err_raw: list[tuple[float, float, float]] = []  # (x, y_top, y_bot)
+        vec_h_err_raw: list[tuple[float, float, float]] = []  # (y, x_left, x_right)
+        err_drawing_indices: set[int] = set()
+
+        def _on_bar_v_wall(ex: float, ey0: float, ey1: float) -> bool:
+            for br in bar_rects:
+                if (abs(ex - br.x0) <= 1.0 or abs(ex - br.x1) <= 1.0) and ey0 >= br.y0 - 1.5 and ey1 <= br.y1 + 1.5:
+                    return True
+            return False
+
+        def _on_bar_h_wall(ey: float, ex0: float, ex1: float) -> bool:
+            for br in bar_rects:
+                if (abs(ey - br.y0) <= 1.0 or abs(ey - br.y1) <= 1.0) and ex0 >= br.x0 - 1.5 and ex1 <= br.x1 + 1.5:
+                    return True
+            return False
+
+        for d_idx, d in enumerate(drawings):
+            if not vec_bars or d_idx in bar_drawing_indices:
+                continue
+            r = d.get("rect")
+            if r is None or not plot_rect.contains(pymupdf.Point((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0)):
+                continue
+            stroke_rgb = _rgb_tuple_255(d.get("color")) if _is_opaque(d.get("stroke_opacity"), 0.25) else None
+            fill_rgb = _rgb_tuple_255(d.get("fill")) if _is_opaque(d.get("fill_opacity"), 0.25) else None
+            want_v = bar_orientation != "horizontal"
+            want_h = bar_orientation == "horizontal"
+
+            # 2A. Filled thin capsule/polygon error-bar stems (Origin / Illustrator / CorelDraw)
+            if stroke_rgb is None and fill_rgb is not None and min(fill_rgb) <= 240:
+                if want_v and r.width <= 2.5 and 0.8 <= r.height <= plot_h * 0.70:
+                    ex = (r.x0 + r.x1) / 2.0
+                    if ax_left + 1.5 < ex < ax_right - 1.5 and not _on_bar_v_wall(ex, r.y0, r.y1):
+                        vec_v_err_raw.append((ex, float(r.y0), float(r.y1)))
+                        err_drawing_indices.add(d_idx)
+                        continue
+                if want_h and r.height <= 2.5 and 0.8 <= r.width <= plot_w * 0.70:
+                    ey = (r.y0 + r.y1) / 2.0
+                    if ax_top + 1.5 < ey < ax_bottom - 1.5 and not _on_bar_h_wall(ey, r.x0, r.x1):
+                        vec_h_err_raw.append((ey, float(r.x0), float(r.x1)))
+                        err_drawing_indices.add(d_idx)
+                        continue
                 continue
 
-            # B. Error-bar vertical stems (short dark vertical lines inside plot)
-            if stroke_rgb is not None and max(stroke_rgb) < 90 and len(items) == 1 and items[0][0] == "l":
-                p1, p2 = items[0][1], items[0][2]
-                if abs(p1.x - p2.x) <= 0.8 and 3.0 <= abs(p2.y - p1.y) <= plot_rect.height * 0.65:
+            if stroke_rgb is None or min(stroke_rgb) > 240:
+                continue
+            items = d.get("items", [])
+            if not items or not all(it[0] == "l" for it in items):
+                continue
+            # Ignore rectangles (e.g., legend boxes)
+            if _extract_rects_from_drawing(d):
+                continue
+            # Error-bar drawings contain exclusively horizontal/vertical segments
+            if not all(abs(it[1].x - it[2].x) <= 1.0 or abs(it[1].y - it[2].y) <= 1.0 for it in items):
+                continue
+            # Skip filled 2D patches (but allow matplotlib single-line caps/stems emitted as type='fs')
+            if fill_rgb is not None and len(items) > 1 and r.width >= 3.0 and r.height >= 3.0:
+                continue
+
+            added_any = False
+            for _, p1, p2 in items:
+                if want_v and abs(p1.x - p2.x) <= 1.0:
+                    seg_len = abs(p2.y - p1.y)
                     ex = (p1.x + p2.x) / 2.0
-                    if ax_left + 3.0 < ex < ax_right - 3.0:
-                        vec_err_lines.append((ex, min(p1.y, p2.y), max(p1.y, p2.y)))
+                    ey0, ey1 = min(p1.y, p2.y), max(p1.y, p2.y)
+                    if (
+                        0.8 <= seg_len <= plot_h * 0.70
+                        and ax_left + 1.5 < ex < ax_right - 1.5
+                        and not _on_bar_v_wall(ex, ey0, ey1)
+                    ):
+                        vec_v_err_raw.append((ex, ey0, ey1))
+                        added_any = True
+                elif want_h and abs(p1.y - p2.y) <= 1.0:
+                    seg_len = abs(p2.x - p1.x)
+                    ey = (p1.y + p2.y) / 2.0
+                    ex0, ex1 = min(p1.x, p2.x), max(p1.x, p2.x)
+                    if (
+                        0.8 <= seg_len <= plot_w * 0.70
+                        and ax_top + 1.5 < ey < ax_bottom - 1.5
+                        and not _on_bar_h_wall(ey, ex0, ex1)
+                    ):
+                        vec_h_err_raw.append((ey, ex0, ex1))
+                        added_any = True
+            if added_any:
+                err_drawing_indices.add(d_idx)
+
+        vec_v_err_lines = _merge_collinear_segments(vec_v_err_raw)
+        vec_h_err_lines = _merge_collinear_segments(vec_h_err_raw)
+
+        # Pass 3: Collect curves (straight 'l' & cubic Bezier 'c'; colored & monochrome/black;
+        #         stitch consecutive single-segment drawings; reject transparent/pastel watermarks)
+        raw_curve_chains: list[dict[str, Any]] = []
+        stitch_pool: list[dict[str, Any]] = []
+
+        def _is_faint_pastel(rgb: tuple[int, int, int]) -> bool:
+            return min(rgb) > 205 or (sum(rgb) / 3.0 > 225.0 and (max(rgb) - min(rgb)) < 45)
+
+        def _is_inside_any_bar(pts_list: Sequence[tuple[float, float]]) -> bool:
+            if not bar_rects or not pts_list:
+                return False
+            for br in bar_rects:
+                pad_r = pymupdf.Rect(br.x0 - 1.5, br.y0 - 1.5, br.x1 + 1.5, br.y1 + 1.5)
+                if all(pad_r.contains(pymupdf.Point(px, py)) for px, py in pts_list):
+                    return True
+            return False
+
+        def _is_valid_curve_chain(pts_list: list[tuple[float, float]]) -> list[tuple[float, float]] | None:
+            in_pts = [
+                (px, py)
+                for px, py in pts_list
+                if ax_left - 2.0 <= px <= ax_right + 2.0 and ax_top - 2.0 <= py <= ax_bottom + 2.0
+            ]
+            if len(in_pts) < 2:
+                return None
+            xs_p = [p[0] for p in in_pts]
+            ys_p = [p[1] for p in in_pts]
+            dx = max(xs_p) - min(xs_p)
+            dy = max(ys_p) - min(ys_p)
+            if not (dx >= plot_w * 0.12 or (dy >= plot_h * 0.20 and dx >= plot_w * 0.02)):
+                return None
+            # Reject single straight horizontal/vertical lines (gridlines, axes, error stems, legend samples)
+            if len(in_pts) == 2:
+                if dx < plot_w * 0.15 or dy < plot_h * 0.05:
+                    return None
+                if _is_inside_any_bar(in_pts):
+                    return None
+                mid_x = (in_pts[0][0] + in_pts[1][0]) / 2.0
+                mid_y = (in_pts[0][1] + in_pts[1][1]) / 2.0
+                if not (ax_left + 2.5 < mid_x < ax_right - 2.5 and ax_top + 2.5 < mid_y < ax_bottom - 2.5):
+                    return None
+                return in_pts
+            # Reject closed tiny scatter markers
+            if math.hypot(in_pts[0][0] - in_pts[-1][0], in_pts[0][1] - in_pts[-1][1]) <= 1.2 and dx <= 14.0 and dy <= 14.0:
+                return None
+            # Reject axis-aligned rectangular frames / L-shapes / legend boxes
+            all_axis_aligned = all(
+                abs(in_pts[k][0] - in_pts[k + 1][0]) <= 1.0 or abs(in_pts[k][1] - in_pts[k + 1][1]) <= 1.0
+                for k in range(len(in_pts) - 1)
+            )
+            if all_axis_aligned:
+                ux = _cluster_coords(xs_p, tol=1.5)
+                uy = _cluster_coords(ys_p, tol=1.5)
+                if len(ux) <= 2 and len(uy) <= 2:
+                    return None
+            # Distinguish monochrome/black data curves from frame borders via strictly interior points
+            interior = [
+                p
+                for p in in_pts
+                if ax_left + 2.5 < p[0] < ax_right - 2.5 and ax_top + 2.5 < p[1] < ax_bottom - 2.5
+            ]
+            if len(interior) < 2 or (len(interior) / len(in_pts)) < 0.30:
+                return None
+            if _is_inside_any_bar(in_pts):
+                return None
+            return in_pts
+
+        for d_idx, d in enumerate(drawings):
+            if d_idx in bar_drawing_indices or d_idx in err_drawing_indices:
+                continue
+            if not _is_opaque(d.get("stroke_opacity"), 0.25):
+                continue
+            r = d.get("rect")
+            if r is None or not plot_rect.contains(pymupdf.Point((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0)):
+                continue
+            stroke_rgb = _rgb_tuple_255(d.get("color"))
+            fill_rgb = _rgb_tuple_255(d.get("fill"))
+            # Require visible, non-pastel stroke and no 2D fill (avoids filled bars, hatch patterns, watermarks)
+            if stroke_rgb is None or _is_faint_pastel(stroke_rgb) or fill_rgb is not None:
+                continue
+            if _extract_rects_from_drawing(d):
+                continue
+            items = d.get("items", [])
+            subpaths = _extract_subpaths(items)
+            if not subpaths:
                 continue
 
-            # C. Multi-vertex colored curve polylines
-            if stroke_rgb is not None and not _is_neutral_or_white(stroke_rgb):
-                pts: list[tuple[float, float]] = []
-                for it in items:
-                    if it[0] == "l":
-                        p1, p2 = it[1], it[2]
-                        if not pts or (abs(pts[-1][0] - p1.x) > 0.2 or abs(pts[-1][1] - p1.y) > 0.2):
-                            pts.append((float(p1.x), float(p1.y)))
-                        pts.append((float(p2.x), float(p2.y)))
-                # Keep curves spanning meaningful horizontal distance inside plot
-                if len(pts) >= 4:
-                    xs_p = [p[0] for p in pts]
-                    if (max(xs_p) - min(xs_p)) >= plot_rect.width * 0.12:
-                        s_hex = f"#{stroke_rgb[0]:02x}{stroke_rgb[1]:02x}{stroke_rgb[2]:02x}"
-                        for px, py in pts:
-                            if ax_left - 2.0 <= px <= ax_right + 2.0 and ax_top - 2.0 <= py <= ax_bottom + 2.0:
-                                xv, yv = pts_calib.pixel_to_data(px, py)
-                                vec_curves.append(
-                                    {
-                                        "series": s_hex,
-                                        "color_rgb": list(stroke_rgb),
-                                        "x": float(xv),
-                                        "y": float(yv),
-                                    }
-                                )
+            dashes_str = str(d.get("dashes") or "").strip()
+            is_dashed = bool(dashes_str and dashes_str not in ("[] 0", "[]0"))
+            s_hex = f"#{stroke_rgb[0]:02x}{stroke_rgb[1]:02x}{stroke_rgb[2]:02x}"
 
-        # Match vertical error bars to vector bars by horizontal proximity
+            accepted_any = False
+            # Always stitch single 2-point segments across drawings BEFORE validation so multi-segment
+            # curves emitted as separate 1-line drawings (Origin/SigmaPlot) stay whole instead of fragmenting.
+            if len(subpaths) == 1 and len(subpaths[0]) == 2:
+                sp = subpaths[0]
+                p_start, p_end = sp[0], sp[-1]
+                seg_len = math.hypot(p_end[0] - p_start[0], p_end[1] - p_start[1])
+                # Skip purely vertical error-bar stems and short horizontal error caps (< 8 pt)
+                is_vert_stem = abs(p_end[0] - p_start[0]) <= 0.8
+                is_tiny_h_cap = abs(p_end[1] - p_start[1]) <= 0.8 and abs(p_end[0] - p_start[0]) <= 8.0
+                if not is_vert_stem and not is_tiny_h_cap and seg_len >= 1.5 and not _is_inside_any_bar(sp):
+                    stitch_pool.append(
+                        {
+                            "hex": s_hex,
+                            "rgb": list(stroke_rgb),
+                            "is_dashed": is_dashed,
+                            "points": list(sp),
+                        }
+                    )
+                continue
+
+            for sp in subpaths:
+                valid_pts = _is_valid_curve_chain(sp)
+                if valid_pts is not None:
+                    raw_curve_chains.append(
+                        {
+                            "hex": s_hex,
+                            "rgb": list(stroke_rgb),
+                            "is_dashed": is_dashed,
+                            "points": valid_pts,
+                        }
+                    )
+                    accepted_any = True
+
+            # Queue short multi-vertex open subpaths for cross-drawing stitching
+            if not accepted_any and len(subpaths) == 1:
+                sp = subpaths[0]
+                if len(sp) >= 3:
+                    p_start, p_end = sp[0], sp[-1]
+                    seg_len = math.hypot(p_end[0] - p_start[0], p_end[1] - p_start[1])
+                    is_tiny_loop = (
+                        seg_len <= 1.2
+                        and (max(p[0] for p in sp) - min(p[0] for p in sp)) <= 14.0
+                        and (max(p[1] for p in sp) - min(p[1] for p in sp)) <= 14.0
+                    )
+                    if not is_tiny_loop and not _is_inside_any_bar(sp):
+                        stitch_pool.append(
+                            {
+                                "hex": s_hex,
+                                "rgb": list(stroke_rgb),
+                                "is_dashed": is_dashed,
+                                "points": list(sp),
+                            }
+                        )
+
+            # Handle stroked dashed curves emitted as separate short open segments in one drawing
+            if not accepted_any and len(subpaths) >= 4:
+                open_dashes = [
+                    sp
+                    for sp in subpaths
+                    if not (
+                        len(sp) >= 3
+                        and math.hypot(sp[0][0] - sp[-1][0], sp[0][1] - sp[-1][1]) <= 1.2
+                        and (max(p[0] for p in sp) - min(p[0] for p in sp)) <= 14.0
+                        and (max(p[1] for p in sp) - min(p[1] for p in sp)) <= 14.0
+                    )
+                ]
+                if len(open_dashes) >= 4:
+                    gaps = [
+                        math.hypot(open_dashes[k + 1][0][0] - open_dashes[k][-1][0], open_dashes[k + 1][0][1] - open_dashes[k][-1][1])
+                        for k in range(len(open_dashes) - 1)
+                    ]
+                    if gaps and float(np.median(gaps)) <= max(14.0, plot_w * 0.06):
+                        combined = [pt for sp in open_dashes for pt in sp]
+                        valid_pts = _is_valid_curve_chain(combined)
+                        if valid_pts is not None:
+                            raw_curve_chains.append(
+                                {
+                                    "hex": s_hex,
+                                    "rgb": list(stroke_rgb),
+                                    "is_dashed": True,
+                                    "points": valid_pts,
+                                }
+                            )
+
+        # Iteratively stitch open curve chains sharing an endpoint (order-independent)
+        merged_chains = list(stitch_pool)
+        changed = True
+        while changed:
+            changed = False
+            for i in range(len(merged_chains)):
+                if merged_chains[i] is None:
+                    continue
+                ci = merged_chains[i]
+                pi = ci["points"]
+                for j in range(i + 1, len(merged_chains)):
+                    cj = merged_chains[j]
+                    if cj is None or cj["hex"] != ci["hex"] or cj["is_dashed"] != ci["is_dashed"]:
+                        continue
+                    pj = cj["points"]
+                    if math.hypot(pi[-1][0] - pj[0][0], pi[-1][1] - pj[0][1]) <= 1.5:
+                        pi.extend(pj[1:])
+                    elif math.hypot(pi[-1][0] - pj[-1][0], pi[-1][1] - pj[-1][1]) <= 1.5:
+                        pi.extend(list(reversed(pj))[1:])
+                    elif math.hypot(pi[0][0] - pj[-1][0], pi[0][1] - pj[-1][1]) <= 1.5:
+                        ci["points"] = list(pj[:-1]) + pi
+                        pi = ci["points"]
+                    elif math.hypot(pi[0][0] - pj[0][0], pi[0][1] - pj[0][1]) <= 1.5:
+                        ci["points"] = list(reversed(pj))[:-1] + pi
+                        pi = ci["points"]
+                    else:
+                        continue
+                    merged_chains[j] = None  # type: ignore[call-overload]
+                    changed = True
+                    break
+            merged_chains = [c for c in merged_chains if c is not None]
+
+        # Validate stitched cross-drawing curve chains (also handles standalone diagonal regression lines)
+        for chain in merged_chains:
+            valid_pts = _is_valid_curve_chain(chain["points"])
+            if valid_pts is not None:
+                # Order monotonic curves cleanly from left to right
+                if len(valid_pts) >= 2 and valid_pts[0][0] > valid_pts[-1][0]:
+                    xs_seq = [p[0] for p in valid_pts]
+                    if all(xs_seq[k] >= xs_seq[k + 1] - 0.5 for k in range(len(xs_seq) - 1)):
+                        valid_pts = list(reversed(valid_pts))
+                raw_curve_chains.append(
+                    {
+                        "hex": chain["hex"],
+                        "rgb": chain["rgb"],
+                        "is_dashed": chain["is_dashed"],
+                        "points": valid_pts,
+                    }
+                )
+
+        # Assign series names to curves: keep bare `#rrggbb` when only one chain has that style,
+        # distinguish solid vs dashed, and number distinct chains (`#000000_1`, `#000000_2`, ...)
+        # when multiple monochrome/same-color curves coexist in one panel.
+        color_dash_modes: dict[str, set[bool]] = {}
+        style_counts: dict[tuple[str, bool], int] = {}
+        for ch in raw_curve_chains:
+            color_dash_modes.setdefault(ch["hex"], set()).add(bool(ch["is_dashed"]))
+            key = (ch["hex"], bool(ch["is_dashed"]))
+            style_counts[key] = style_counts.get(key, 0) + 1
+
+        style_seen: dict[tuple[str, bool], int] = {}
+        vec_curves: list[dict[str, Any]] = []
+        for ch in raw_curve_chains:
+            key = (ch["hex"], bool(ch["is_dashed"]))
+            base_name = ch["hex"]
+            if len(color_dash_modes[ch["hex"]]) > 1 and ch["is_dashed"]:
+                base_name = f"{ch['hex']}_dashed"
+            if style_counts[key] > 1:
+                style_seen[key] = style_seen.get(key, 0) + 1
+                s_name = f"{base_name}_{style_seen[key]}"
+            else:
+                s_name = base_name
+            for px, py in ch["points"]:
+                xv, yv = pts_calib.pixel_to_data(px, py)
+                vec_curves.append(
+                    {
+                        "series": s_name,
+                        "color_rgb": ch["rgb"],
+                        "x": float(xv),
+                        "y": float(yv),
+                    }
+                )
+
+        # Match error bars & category labels to vector bars
         if vec_bars:
-            vec_bars.sort(key=lambda b: b["x_pt"])
+            if bar_orientation == "horizontal":
+                vec_bars.sort(key=lambda b: b["y_pt"])
+            else:
+                vec_bars.sort(key=lambda b: b["x_pt"])
             color_order: list[str] = []
-            for b in vec_bars:
+            for idx, b in enumerate(vec_bars):
                 if b["color_hex"] not in color_order:
                     color_order.append(b["color_hex"])
                 b["series"] = f"series_{color_order.index(b['color_hex']) + 1}_{b['color_hex']}"
-                # Match error bar stem aligned with bar center
-                matched_err = [
-                    e for e in vec_err_lines if abs(e[0] - b["x_pt"]) <= max(3.5, (b["rect_pts"][2] - b["rect_pts"][0]) * 0.25)
-                    and e[1] <= b["tip_y_pt"] + 3.0 and e[2] >= b["tip_y_pt"] - 3.0
-                ]
-                if matched_err:
-                    e_top = min(e[1] for e in matched_err)
-                    e_bot = max(e[2] for e in matched_err)
-                    _, eh = pts_calib.pixel_to_data(b["x_pt"], e_top)
-                    _, el = pts_calib.pixel_to_data(b["x_pt"], e_bot)
-                    b["err_high"] = float(eh)
-                    b["err_low"] = float(el)
-                    b["err_plus"] = float(eh - b["value"])
-                    b["err_minus"] = float(b["value"] - el)
-                    b["err_top_pt"] = e_top
-                    b["err_bot_pt"] = e_bot
-                if x_cat_labels:
-                    nearest_lbl = min(x_cat_labels, key=lambda c: abs(c[0] - b["x_pt"]))
-                    b["category"] = nearest_lbl[1]
+                rr_x0, rr_y0, rr_x1, rr_y1 = b["rect_pts"]
+
+                if bar_orientation == "horizontal":
+                    bar_h = rr_y1 - rr_y0
+                    tol_y = min(5.0, max(2.0, bar_h * 0.30))
+                    is_rightward = abs(b["tip_x_pt"] - rr_x1) <= 0.5
+                    matched_err = [
+                        e
+                        for e in vec_h_err_lines
+                        if abs(e[0] - b["y_pt"]) <= tol_y
+                        and e[1] <= b["tip_x_pt"] + 3.5
+                        and e[2] >= b["tip_x_pt"] - 3.5
+                        and ((is_rightward and e[2] > rr_x1 + 0.3) or ((not is_rightward) and e[1] < rr_x0 - 0.3))
+                    ]
+                    if matched_err:
+                        e_left = min(e[1] for e in matched_err)
+                        e_right = max(e[2] for e in matched_err)
+                        val_l, _ = pts_calib.pixel_to_data(e_left, b["y_pt"])
+                        val_r, _ = pts_calib.pixel_to_data(e_right, b["y_pt"])
+                        el, eh = min(float(val_l), float(val_r)), max(float(val_l), float(val_r))
+                        b["err_high"] = eh
+                        b["err_low"] = el
+                        b["err_plus"] = float(eh - b["value"])
+                        b["err_minus"] = float(b["value"] - el)
+                        b["err_left_pt"] = e_left
+                        b["err_right_pt"] = e_right
+                    if y_cat_labels:
+                        nearest_lbl = min(y_cat_labels, key=lambda c: abs(c[0] - b["y_pt"]))
+                        b["category"] = nearest_lbl[1]
+                    else:
+                        b["category"] = f"bar_{idx + 1}"
                 else:
-                    b["category"] = f"bar_{vec_bars.index(b) + 1}"
+                    bar_w = rr_x1 - rr_x0
+                    tol_x = min(5.0, max(2.0, bar_w * 0.30))
+                    is_upward = abs(b["tip_y_pt"] - rr_y0) <= 0.5
+                    matched_err = [
+                        e
+                        for e in vec_v_err_lines
+                        if abs(e[0] - b["x_pt"]) <= tol_x
+                        and e[1] <= b["tip_y_pt"] + 3.5
+                        and e[2] >= b["tip_y_pt"] - 3.5
+                        and ((is_upward and e[1] < rr_y0 - 0.3) or ((not is_upward) and e[2] > rr_y1 + 0.3))
+                    ]
+                    if matched_err:
+                        e_top = min(e[1] for e in matched_err)
+                        e_bot = max(e[2] for e in matched_err)
+                        _, val_t = pts_calib.pixel_to_data(b["x_pt"], e_top)
+                        _, val_b = pts_calib.pixel_to_data(b["x_pt"], e_bot)
+                        el, eh = min(float(val_t), float(val_b)), max(float(val_t), float(val_b))
+                        b["err_high"] = eh
+                        b["err_low"] = el
+                        b["err_plus"] = float(eh - b["value"])
+                        b["err_minus"] = float(b["value"] - el)
+                        b["err_top_pt"] = e_top
+                        b["err_bot_pt"] = e_bot
+                    if x_cat_labels:
+                        nearest_lbl = min(x_cat_labels, key=lambda c: abs(c[0] - b["x_pt"]))
+                        b["category"] = nearest_lbl[1]
+                    else:
+                        b["category"] = f"bar_{idx + 1}"
 
         if not vec_bars and not vec_curves:
             return {
                 "success": False,
                 "is_vector": True,
-                "reason": "Axes were calibrated from vector ticks, but no colored vector curves or filled bars matched; use raster extract_chart_series.",
-                "y_fit_r2": round(y_r2, 6),
+                "reason": "Axes were calibrated from vector ticks, but no vector curves or bars matched; use raster extract_chart_series.",
+                "y_fit_r2": round(y_r2, 6) if y_r2 is not None else None,
                 "x_fit_r2": round(x_r2, 6) if x_r2 is not None else None,
+                "x_scale": x_scale,
+                "y_scale": y_scale,
             }
 
         # Optional visual verification overlay rendered on the exact cropped PDF region
@@ -686,29 +2021,39 @@ def extract_pdf_vector_plot(
                 x_data_max=x_data_max,
                 y_data_min=y_data_min,
                 y_data_max=y_data_max,
+                x_scale=x_scale,
+                y_scale=y_scale,
             )
-            bars_for_overlay = [
-                {
-                    "bar_box": [
-                        (b["rect_pts"][0] - region.x0) * scale,
-                        (b["rect_pts"][1] - region.y0) * scale,
-                        (b["rect_pts"][2] - region.x0) * scale,
-                        (b["rect_pts"][3] - region.y0) * scale,
-                    ],
-                    "tip_pixel": (b["tip_y_pt"] - region.y0) * scale,
-                    "x": b["x"],
-                    "value": b["value"],
-                    **(
-                        {
-                            "err_top_pixel": (b["err_top_pt"] - region.y0) * scale,
-                            "err_bottom_pixel": (b["err_bot_pt"] - region.y0) * scale,
-                        }
-                        if "err_top_pt" in b
-                        else {}
-                    ),
-                }
-                for b in vec_bars
-            ]
+            bars_for_overlay: list[dict[str, Any]] = []
+            for b in vec_bars:
+                box_px = [
+                    (b["rect_pts"][0] - region.x0) * scale,
+                    (b["rect_pts"][1] - region.y0) * scale,
+                    (b["rect_pts"][2] - region.x0) * scale,
+                    (b["rect_pts"][3] - region.y0) * scale,
+                ]
+                if b.get("orientation") == "horizontal":
+                    entry: dict[str, Any] = {
+                        "bar_box": box_px,
+                        "tip_pixel": (b["tip_x_pt"] - region.x0) * scale,
+                        "y": b["y"],
+                        "value": b["value"],
+                    }
+                    if "err_left_pt" in b:
+                        entry["err_left_pixel"] = (b["err_left_pt"] - region.x0) * scale
+                        entry["err_right_pixel"] = (b["err_right_pt"] - region.x0) * scale
+                else:
+                    entry = {
+                        "bar_box": box_px,
+                        "tip_pixel": (b["tip_y_pt"] - region.y0) * scale,
+                        "x": b["x"],
+                        "value": b["value"],
+                    }
+                    if "err_top_pt" in b:
+                        entry["err_top_pixel"] = (b["err_top_pt"] - region.y0) * scale
+                        entry["err_bottom_pixel"] = (b["err_bot_pt"] - region.y0) * scale
+                bars_for_overlay.append(entry)
+
             vpath = render_verification_overlay(
                 img_rgb,
                 px_calib,
@@ -718,7 +2063,8 @@ def extract_pdf_vector_plot(
             )
             verify_path_str = str(vpath.resolve())
 
-        # Export CSV when requested
+        # Export CSV when requested (keep single-type bar/curve schemas 100% backward compatible;
+        # export BOTH cleanly with `element_type` when bars and curves coexist)
         out_csv_str: str | None = None
         if output_csv is not None:
             if vec_bars and not vec_curves:
@@ -731,19 +2077,56 @@ def extract_pdf_vector_plot(
                     for b in vec_bars
                 ]
                 out_csv_str = str(write_records_csv(export_rows, output_csv).resolve())
-            else:
+            elif vec_curves and not vec_bars:
                 export_rows = [{"series": r["series"], "x": r["x"], "y": r["y"]} for r in vec_curves]
                 out_csv_str = str(write_records_csv(export_rows, output_csv).resolve())
+            else:
+                has_err = any("err_low" in b or "err_high" in b for b in vec_bars)
+                fieldnames = ["element_type", "series", "category", "x", "y", "value"]
+                if has_err:
+                    fieldnames.extend(["err_low", "err_high", "err_minus", "err_plus"])
+                export_rows = []
+                for b in vec_bars:
+                    is_h = b.get("orientation") == "horizontal"
+                    row: dict[str, Any] = {
+                        "element_type": "bar",
+                        "series": b["series"],
+                        "category": b.get("category", ""),
+                        "x": b["value"] if is_h else b.get("x", ""),
+                        "y": b.get("y", "") if is_h else b["value"],
+                        "value": b["value"],
+                    }
+                    if has_err:
+                        for ek in ("err_low", "err_high", "err_minus", "err_plus"):
+                            row[ek] = b.get(ek, "")
+                    export_rows.append(row)
+                for r in vec_curves:
+                    row = {
+                        "element_type": "curve",
+                        "series": r["series"],
+                        "category": "",
+                        "x": r["x"],
+                        "y": r["y"],
+                        "value": r["y"],
+                    }
+                    if has_err:
+                        for ek in ("err_low", "err_high", "err_minus", "err_plus"):
+                            row[ek] = ""
+                    export_rows.append(row)
+                out_csv_str = str(write_records_csv(export_rows, output_csv, fieldnames=fieldnames).resolve())
 
         return {
             "success": True,
             "is_vector": True,
             "pdf_path": str(src.resolve()),
             "page": int(page_number),
-            "y_fit_r2": round(y_r2, 6),
+            "y_fit_r2": round(y_r2, 6) if y_r2 is not None else None,
             "y_ticks_used": y_n,
             "x_fit_r2": round(x_r2, 6) if x_r2 is not None else None,
             "x_ticks_used": x_n,
+            "x_scale": x_scale,
+            "y_scale": y_scale,
+            "bar_orientation": bar_orientation,
             "calibration_pts": pts_calib.to_dict(),
             "bar_count": len(vec_bars),
             "curve_point_count": len(vec_curves),

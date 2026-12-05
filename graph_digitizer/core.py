@@ -280,21 +280,43 @@ def detect_plot_box(image_rgb: np.ndarray) -> dict[str, Any]:
     left_pool = [x for x in inner_v if x <= width * 0.55] or inner_v
     left = max(left_pool, key=lambda x: (int(col_counts[x]), -x))
 
-    # Top boundary: check if there is a top frame line; else use top extent of the left vertical axis
-    top_pool = [y for y in inner_h if y < bottom - height * 0.2]
+    # Top boundary: anchor to top extent of left vertical axis; only use a top frame line near that extent
+    # (prevents horizontal bar edges or in-plot legend borders from truncating open L-shaped axes).
+    ys_on_left = np.flatnonzero(v_lines[:, max(0, left - 2) : min(width, left + 3)].any(axis=1))
+    left_top = int(ys_on_left[0]) if ys_on_left.size else None
+    top_tol = max(12, int(round(height * 0.03)))
+    top_pool = [
+        y
+        for y in inner_h
+        if y < bottom - height * 0.2
+        and int(row_counts[y]) >= int(row_counts[bottom] * 0.65)
+        and (left_top is None or y <= left_top + top_tol)
+    ]
     if top_pool:
         top = min(top_pool, key=lambda y: (y, -int(row_counts[y])))
+    elif left_top is not None:
+        top = left_top
     else:
-        ys_on_left = np.flatnonzero(v_lines[:, max(0, left - 1) : min(width, left + 2)].any(axis=1))
-        top = int(ys_on_left[0]) if ys_on_left.size else max(0, int(round(height * 0.08)))
+        top = max(0, int(round(height * 0.08)))
 
-    # Right boundary: check for right frame line; else use rightmost extent of the bottom horizontal axis
-    right_pool = [x for x in inner_v if x > left + width * 0.2]
+    # Right boundary: anchor to rightmost extent of bottom horizontal axis; only use a right frame line
+    # near or beyond that extent (prevents tall dark bar edges from truncating open L-shaped axes).
+    xs_on_bottom = np.flatnonzero(h_lines[max(0, bottom - 2) : min(height, bottom + 3), :].any(axis=0))
+    bottom_right = int(xs_on_bottom[-1]) if xs_on_bottom.size else None
+    right_tol = max(12, int(round(width * 0.03)))
+    right_pool = [
+        x
+        for x in inner_v
+        if x > left + width * 0.2
+        and int(col_counts[x]) >= int(col_counts[left] * 0.65)
+        and (bottom_right is None or x >= bottom_right - right_tol)
+    ]
     if right_pool:
         right = max(right_pool, key=lambda x: (x, int(col_counts[x])))
+    elif bottom_right is not None:
+        right = bottom_right
     else:
-        xs_on_bottom = np.flatnonzero(h_lines[max(0, bottom - 1) : min(height, bottom + 2), :].any(axis=0))
-        right = int(xs_on_bottom[-1]) if xs_on_bottom.size else min(width - 1, int(round(width * 0.92)))
+        right = min(width - 1, int(round(width * 0.92)))
 
     if right <= left + 10 or bottom <= top + 10:
         pad_x = max(1, int(round(width * 0.12)))
@@ -346,7 +368,7 @@ def detect_plot_palette(
         order = np.argsort(-counts)
         merged: list[tuple[np.ndarray, int]] = []
         for idx in order:
-            c_bin = uniq[idx]
+            c_bin = uniq[idx].astype(np.float64)
             cnt = int(counts[idx])
             if cnt < max(8, int(total_px * 0.0002)):
                 continue
@@ -358,7 +380,7 @@ def detect_plot_palette(
                     placed = True
                     break
             if not placed and len(merged) < max_colors * 3:
-                merged.append((c_bin.astype(np.float64), cnt))
+                merged.append((c_bin, cnt))
 
         refined: list[dict[str, Any]] = []
         for center, cnt in sorted(merged, key=lambda x: -x[1]):

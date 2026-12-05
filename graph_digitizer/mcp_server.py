@@ -27,6 +27,7 @@ from .extractors import (
     crop_region_zoom,
     digitize_pixel_points,
     extract_bar_chart,
+    extract_curve_band,
     extract_multi_curves,
     extract_scatter_points,
     prepare_calibration_view,
@@ -252,17 +253,22 @@ if FastMCP is not None:
         category_labels: list[str] | None = None,
         output_csv: str | None = None,
         verify_image: str | None = None,
+        exclude_boxes: list[list[float]] | None = None,
+        bar_mode: str = "auto",
+        require_baseline_anchor: bool = True,
     ) -> dict[str, Any]:
-        """Unified multi-chart extractor for ``curve``, ``bar``, or ``scatter`` plots + visual QA overlay.
+        """Unified multi-chart extractor for ``curve``, ``bar``, ``scatter``, or ``ribbon`` plots + visual QA overlay.
 
-        ``series_list`` items have ``{"name": "...", "color": [R, G, B], "tolerance": 22}``.
-        Always pass ``verify_image`` so the agent can visually verify fit accuracy on original pixels.
+        ``series_list`` items have ``{"name": "...", "color": [R, G, B], "tolerance": 22}``
+        (with optional ``"bar_mode": "outlined"`` for hollow/white bars or ``"line_color"`` for ribbons).
+        Pass ``exclude_boxes=[[left, top, right, bottom], ...]`` in image pixels to mask in-plot legends
+        or annotations. Always pass ``verify_image`` so the agent can visually verify fit accuracy.
         """
         image = load_image_rgb(image_path)
         axis = AxisCalibration.from_dict(calibration)
         ctype = chart_type.strip().lower()
 
-        curves = bars = scatters = None
+        curves = bars = scatters = ribbons = None
         if ctype == "curve":
             records = extract_multi_curves(
                 image,
@@ -272,6 +278,7 @@ if FastMCP is not None:
                 samples=samples,
                 color_space=color_space,
                 track_continuity=True,
+                exclude_boxes=exclude_boxes,
             )
             curves = records
         elif ctype == "bar":
@@ -285,6 +292,9 @@ if FastMCP is not None:
                 roi=roi,
                 color_space=color_space,
                 category_labels=category_labels,
+                exclude_boxes=exclude_boxes,
+                bar_mode=bar_mode,
+                require_baseline_anchor=require_baseline_anchor,
             )
             bars = records
         elif ctype == "scatter":
@@ -295,24 +305,42 @@ if FastMCP is not None:
                 roi=roi,
                 color_space=color_space,
                 detect_error_bars=detect_error_bars,
+                exclude_boxes=exclude_boxes,
             )
             scatters = records
+        elif ctype == "ribbon":
+            records = extract_curve_band(
+                image,
+                axis,
+                series_list=series_list,
+                roi=roi,
+                samples=samples,
+                color_space=color_space,
+                track_continuity=True,
+                exclude_boxes=exclude_boxes,
+            )
+            ribbons = records
         else:
-            raise ValueError("chart_type must be 'curve', 'bar', or 'scatter'")
+            raise ValueError("chart_type must be 'curve', 'bar', 'scatter', or 'ribbon'")
 
         out_csv_str: str | None = None
         if output_csv:
-            export_rows = [
-                {k: v for k, v in r.items() if k not in {"bar_box", "err_top_pixel", "err_bottom_pixel"}}
-                for r in records
-            ]
+            skip_keys = {"bar_box", "err_top_pixel", "err_bottom_pixel", "err_left_pixel", "err_right_pixel"}
+            export_rows = [{k: v for k, v in r.items() if k not in skip_keys} for r in records]
             out_csv_str = str(write_records_csv(export_rows, output_csv).resolve())
 
         verify_str: str | None = None
         if verify_image:
             verify_str = str(
                 render_verification_overlay(
-                    image, axis, verify_image, curves=curves, bars=bars, scatters=scatters
+                    image,
+                    axis,
+                    verify_image,
+                    curves=curves,
+                    bars=bars,
+                    scatters=scatters,
+                    ribbons=ribbons,
+                    exclude_boxes=exclude_boxes,
                 ).resolve()
             )
 
@@ -333,11 +361,13 @@ if FastMCP is not None:
         pixel_points: list[dict[str, Any]],
         output_csv: str | None = None,
         verify_image: str | None = None,
+        exclude_boxes: list[list[float]] | None = None,
     ) -> dict[str, Any]:
         """Convert agent-read pixel coordinates directly into calibrated X/Y data + visual overlay.
 
-        Ideal for box plots, monochrome overlapping symbols, or complex annotated panels where
-        the agent's native vision reads pixel coordinates from ``chart_calibration_view`` /
+        Ideal for box plots (preserving optional ``group`` and ``stat`` fields such as
+        ``min``/``q1``/``median``/``q3``/``max``), monochrome overlapping symbols, or complex
+        annotated panels where native vision reads coordinates from ``chart_calibration_view`` /
         ``chart_zoom_region``.
         """
         image = load_image_rgb(image_path)
@@ -345,7 +375,15 @@ if FastMCP is not None:
         records = digitize_pixel_points(pixel_points, axis)
         out_csv_str = str(write_records_csv(records, output_csv).resolve()) if output_csv else None
         verify_str = (
-            str(render_verification_overlay(image, axis, verify_image, pixel_points=records).resolve())
+            str(
+                render_verification_overlay(
+                    image,
+                    axis,
+                    verify_image,
+                    pixel_points=records,
+                    exclude_boxes=exclude_boxes,
+                ).resolve()
+            )
             if verify_image
             else None
         )

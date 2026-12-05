@@ -21,12 +21,24 @@ from .extractors import (
     crop_region_zoom,
     digitize_pixel_points,
     extract_bar_chart,
+    extract_curve_band,
     extract_multi_curves,
     extract_scatter_points,
     prepare_calibration_view,
     render_verification_overlay,
 )
 from .pdf_extract import crop_pdf_region, extract_pdf_vector_plot, inspect_pdf_figures
+
+
+def _ensure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 so Chinese captions/paths never crash on Windows consoles."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, AttributeError):
+                pass
 
 
 def _parse_float_list(raw: str) -> list[float]:
@@ -40,6 +52,7 @@ def _parse_int_list(raw: str | None) -> list[int] | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(prog="graph-digitizer", description="Agent-vision PDF & chart data extractor.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -49,6 +62,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ins.add_argument("--pages", type=str, default=None, help="Comma-separated 1-based page numbers")
     p_ins.add_argument("--dpi", type=int, default=300)
     p_ins.add_argument("--no-tables", action="store_true")
+    p_ins.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
     p_crop = sub.add_parser("pdf-crop", help="Crop a single panel at high DPI from PDF + calibration grid.")
     p_crop.add_argument("pdf", type=Path)
@@ -58,6 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     p_crop.add_argument("--pts", action="store_true", help="Treat rect as PDF points instead of normalized 0..1")
     p_crop.add_argument("--dpi", type=int, default=350)
     p_crop.add_argument("--no-calib", action="store_true")
+    p_crop.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
     p_vec = sub.add_parser("pdf-vector", help="Extract exact vector curves or bars+error bars from a PDF page.")
     p_vec.add_argument("pdf", type=Path)
@@ -66,12 +81,14 @@ def main(argv: list[str] | None = None) -> int:
     p_vec.add_argument("--out-csv", type=Path, default=None)
     p_vec.add_argument("--verify", type=Path, default=None)
     p_vec.add_argument("--dpi", type=int, default=250)
+    p_vec.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
     p_cal = sub.add_parser("calib-view", help="Generate pixel-ruler + palette reference image for agent vision.")
     p_cal.add_argument("image", type=Path)
     p_cal.add_argument("--out", type=Path, required=True)
     p_cal.add_argument("--grid-step", type=int, default=None)
     p_cal.add_argument("--roi", type=str, default=None)
+    p_cal.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
     p_zoom = sub.add_parser("zoom", help="Generate 4x magnifier crop with absolute pixel coordinates.")
     p_zoom.add_argument("image", type=Path)
@@ -79,13 +96,15 @@ def main(argv: list[str] | None = None) -> int:
     p_zoom.add_argument("--out", type=Path, required=True)
     p_zoom.add_argument("--scale", type=int, default=4)
     p_zoom.add_argument("--grid-step", type=int, default=10)
+    p_zoom.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
-    p_ext = sub.add_parser("extract", help="Extract curve, bar, scatter, or manual points using a JSON job config.")
+    p_ext = sub.add_parser("extract", help="Extract curve, bar, scatter, ribbon, or manual points using a JSON job config.")
     p_ext.add_argument("image", type=Path)
-    p_ext.add_argument("--type", choices=["curve", "bar", "scatter", "points"], required=True)
+    p_ext.add_argument("--type", choices=["curve", "bar", "scatter", "ribbon", "points"], required=True)
     p_ext.add_argument("--config", type=Path, required=True, help="JSON file with calibration + series_list / pixel_points")
     p_ext.add_argument("--out-csv", type=Path, default=None)
     p_ext.add_argument("--verify", type=Path, default=None)
+    p_ext.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
     args = parser.parse_args(argv)
 
@@ -132,12 +151,13 @@ def main(argv: list[str] | None = None) -> int:
             grid_step=args.grid_step,
         )
     elif args.cmd == "extract":
-        cfg = json.loads(args.config.read_text(encoding="utf-8"))
+        cfg = json.loads(args.config.read_text(encoding="utf-8-sig"))
         img = load_image_rgb(args.image)
         axis = AxisCalibration.from_dict(cfg["calibration"])
         out_csv = args.out_csv or (Path(cfg["output_csv"]) if cfg.get("output_csv") else None)
         verify = args.verify or (Path(cfg["verify_image"]) if cfg.get("verify_image") else None)
-        curves = bars = scatters = mpts = None
+        exclude_boxes = cfg.get("exclude_boxes")
+        curves = bars = scatters = ribbons = mpts = None
         if args.type == "curve":
             records = extract_multi_curves(
                 img,
@@ -146,6 +166,8 @@ def main(argv: list[str] | None = None) -> int:
                 roi=cfg.get("roi"),
                 samples=cfg.get("samples", 100),
                 color_space=cfg.get("color_space", "lab"),
+                track_continuity=bool(cfg.get("track_continuity", True)),
+                exclude_boxes=exclude_boxes,
             )
             curves = records
         elif args.type == "bar":
@@ -156,9 +178,16 @@ def main(argv: list[str] | None = None) -> int:
                 orientation=cfg.get("orientation", "vertical"),
                 baseline_data=float(cfg.get("baseline_data", 0.0)),
                 detect_error_bars=bool(cfg.get("detect_error_bars", True)),
+                error_bar_color=cfg.get("error_bar_color", (0, 0, 0)),
+                error_bar_tolerance=float(cfg.get("error_bar_tolerance", 85.0)),
                 roi=cfg.get("roi"),
+                min_bar_width=int(cfg.get("min_bar_width", 6)),
+                min_bar_height=int(cfg.get("min_bar_height", 4)),
                 color_space=cfg.get("color_space", "lab"),
                 category_labels=cfg.get("category_labels"),
+                exclude_boxes=exclude_boxes,
+                bar_mode=str(cfg.get("bar_mode", "auto")),
+                require_baseline_anchor=bool(cfg.get("require_baseline_anchor", True)),
             )
             bars = records
         elif args.type == "scatter":
@@ -167,25 +196,49 @@ def main(argv: list[str] | None = None) -> int:
                 axis,
                 series_list=cfg["series_list"],
                 roi=cfg.get("roi"),
+                min_area=int(cfg.get("min_area", 6)),
+                max_area=int(cfg.get("max_area", 2500)),
                 color_space=cfg.get("color_space", "lab"),
                 detect_error_bars=bool(cfg.get("detect_error_bars", False)),
+                error_bar_color=cfg.get("error_bar_color", (0, 0, 0)),
+                error_bar_tolerance=float(cfg.get("error_bar_tolerance", 85.0)),
+                exclude_boxes=exclude_boxes,
             )
             scatters = records
+        elif args.type == "ribbon":
+            records = extract_curve_band(
+                img,
+                axis,
+                series_list=cfg["series_list"],
+                roi=cfg.get("roi"),
+                samples=cfg.get("samples", 100),
+                color_space=cfg.get("color_space", "lab"),
+                track_continuity=bool(cfg.get("track_continuity", True)),
+                exclude_boxes=exclude_boxes,
+                min_band_height=int(cfg.get("min_band_height", 2)),
+            )
+            ribbons = records
         else:
             records = digitize_pixel_points(cfg["pixel_points"], axis)
             mpts = records
 
         csv_str = None
         if out_csv:
-            clean_rows = [
-                {k: v for k, v in r.items() if k not in {"bar_box", "err_top_pixel", "err_bottom_pixel"}}
-                for r in records
-            ]
+            skip_keys = {"bar_box", "err_top_pixel", "err_bottom_pixel", "err_left_pixel", "err_right_pixel"}
+            clean_rows = [{k: v for k, v in r.items() if k not in skip_keys} for r in records]
             csv_str = str(write_records_csv(clean_rows, out_csv).resolve())
         verify_str = (
             str(
                 render_verification_overlay(
-                    img, axis, verify, curves=curves, bars=bars, scatters=scatters, pixel_points=mpts
+                    img,
+                    axis,
+                    verify,
+                    curves=curves,
+                    bars=bars,
+                    scatters=scatters,
+                    pixel_points=mpts,
+                    ribbons=ribbons,
+                    exclude_boxes=exclude_boxes,
                 ).resolve()
             )
             if verify
@@ -201,7 +254,11 @@ def main(argv: list[str] | None = None) -> int:
     else:  # pragma: no cover
         parser.error(f"Unknown command: {args.cmd}")
 
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    json_text = json.dumps(result, ensure_ascii=False, indent=2)
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json_text, encoding="utf-8")
+    print(json_text)
     return 0
 
 
