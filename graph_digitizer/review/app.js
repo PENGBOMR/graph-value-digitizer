@@ -23,6 +23,9 @@
     markers:["标记","markers"],series:["全部系列","All series"],rows:["行","rows"],page:["第","p."],pageEnd:["页",""],
     noMatches:["没有符合条件的图","No matching panels"],point:["标点","Points"],interval:["点估计与区间","Intervals"],
     curve:["曲线","Curve"],scatter:["散点","Scatter"],box:["箱线图","Box plot"],ribbon:["阴影带","Band"],bar:["柱状图","Bars"],
+    matrix:["格内数字","Printed grid"],heatmap:["按色标估读","Color scale"],grid:["行 × 列","Rows × columns"],
+    allCells:["全部格子","All cells"],legend:["色标刻度","Legend ticks"],cellState:["格子状态","Cell status"],
+    gridGuide:["核对行列位置和空格。区分格内数值与底色所表示的量。","Check row and column order and blanks. Verify what the printed values and the fill each represent."],
     vector:["PDF 矢量","Vector PDF"],raster:["图像","Raster"],auto:["自动识别","Auto"],
     approvedOnly:["只有已确认的数据可导出。","Only accepted panels can be exported."],
     restored:["复核记录已导入","Review restored"],badReview:["记录与当前批次不符，或格式错误。未更改当前记录。","Invalid or unrelated review. Your current work is unchanged."],
@@ -35,12 +38,22 @@
     unsaved:["记录已更改，关闭页面前请保存。","Save before leaving."],
     noRows:["未取得读数。请核对源文件、刻度与图形设置。","No readings. Check the source, ticks and extraction settings."],
   };
+  const cellStates={
+    read:["读到数值","Read"], missing:["确认缺失","Missing"], blank:["待核空格","Check blank"],
+    conflict:["标记冲突","Conflict"], ambiguous:["多种读法","Ambiguous"], unmatched:["无匹配色","Unmatched"],
+    range_only:["仅有范围","Range only"],mixed:["颜色混杂","Mixed colors"],edge:["靠近色标端点","Near limit"]
+  };
+  const stateText = value => cellStates[value]?.[lang] ?? value;
   const columns = {category:"类别",series:"系列",shape:"形状",hollow:"空心",diameter_pt:"直径 (pt)",
     orientation:"方向",group:"分组",label:"标签",stat:"统计量",value:"数值",estimate:"点估计",low:"下限",high:"上限",
     y_low:"Y 下限",y_high:"Y 上限",x_low:"X 下限",x_high:"X 上限",y_mid:"中间值",mid_source:"中间值来源",
     err_low:"误差下限",err_high:"误差上限",err_plus:"正向长度",err_minus:"负向长度",segment_id:"段号",
     q1:"下四分位数",q3:"上四分位数",median:"中位数",whisker_low:"下须端",whisker_high:"上须端",
     point_id:"点号",sample_method:"取值方式",element_type:"图形",path_count:"绘制次数",
+    row_index:"行号",column_index:"列号",row_label:"行名",column_label:"列名",column_group:"列分组",status:"读数状态",
+    printed_value:"格内数值",printed_unit:"格式单位",annotation:"符号",printed_text:"原文",color_value:"按色标估读",
+    color_match_low:"色标匹配下限",color_match_high:"色标匹配上限",color_distance:"色差",at_limit:"位于端点",
+    color_quantity:"底色含义",cell_hex:"颜色",dominant_fraction:"主色占比",
     x_pixel:"X 像素",y_pixel:"Y 像素",x_pt:"X (pt)",y_pt:"Y (pt)",tip_pixel:"柱端像素",center_pixel:"中心像素"};
   let lang = navigator.language.toLowerCase().startsWith("zh") ? 0 : 1;
   const tr = key => words[key]?.[lang] ?? key;
@@ -163,7 +176,15 @@
     [/^No unique centre line/,"部分位置无法确认中线，中间值留空。"],
     [/^(\d+) y_mid values use/,(_,n)=>n+" 个中间值涉及几何中点，不能直接用作均值。"],
     [/^(.+?): (\d+) unsupported and (\d+) ambiguous X positions/,(_,k,m,n)=>k+" 有 "+m+" 个横坐标无可用读数，另有 "+n+" 个存在多个候选值。"],
-    [/^Expected (\d+) (?:rows|records), (?:recovered|found) (\d+)/,(_,a,b)=>"预计 "+a+" 行，实际提取 "+b+" 行。"],
+    [/^(\d+) blank, conflicting or ambiguous cell/,(_,n)=>n+" 个格子为空、读法不明或与缺失标记冲突，请核对原文。"],
+    [/^(\d+) cells do not map/,(_,n)=>n+" 个格子无法按色标确定唯一数值，请核对刻度和格子位置。"],
+    [/^Some row or column|^Row or column labels/,"缺少行名或列名，请核对行列编号。"],
+    [/^Repeated column names/,"有重复列名，请补充列分组或保留列号。"],
+    [/^Check white cells/,"请对照原图标明缺失格。确认没有缺失时也请填写空列表。"],
+    [/^Near-endpoint colors/,"部分颜色靠近色标端点，可能超出刻度范围，读数已留空。"],
+    [/^Exact endpoint colors/,"色标端点颜色可能已饱和，读数仅表示显示限值。"],
+    [/^Two colorbar ticks/,"仅有两个色标刻度，请核实比例尺和另一处刻度。"],
+    [/^Expected (\d+) (?:rows|records|cells), (?:recovered|found) (\d+)/,(_,a,b)=>"预计 "+a+" 行，实际提取 "+b+" 行。"],
     [/^No records extracted/,"没有读到数据，请核对裁切范围、颜色和遮罩。"],
     [/^No (?:records for series|markers for)(?::)? (.*)\./,(_,v)=>"未找到系列 "+v+" 的数据。"],
     [/^Bar count differs/,"柱子数量与组名不符，相应组名已留空。"],
@@ -196,7 +217,7 @@
     }
     $("source").textContent=labels.join("  ·  ");
     $("incomplete").hidden=p.success;
-    document.querySelector(".guide").textContent=tr(p.success?"guide":"failedHint");
+    document.querySelector(".guide").textContent=tr(p.success?(p.grid?"gridGuide":"guide"):"failedHint");
     const list=$("messages").querySelector("ul");
     list.replaceChildren();
     p.warnings.forEach(w=>{const item=node("li",localMessage(w));item.title=w;list.append(item);});
@@ -222,6 +243,11 @@
     const detail=(k,v)=> $("metadata").append(node("dt",k),node("dd",String(v)));
     detail(tr("input"),p.source);
     if(p.calibration)detail(tr("axes"),["x","y"].map(k=>k.toUpperCase()+" "+tr(p.numeric[k]?p.calibration[k+"_scale"]:"category")).join(" · "));
+    if(p.grid){
+      detail(tr("grid"),p.grid.join(" × "));
+      detail(tr("cellState"), Object.entries(p.status_counts).map(([s,n])=>stateText(s)+" "+n).join(" · "));
+    }
+    if(p.colorbar)detail(tr("legend"),tr(p.colorbar.scale)+" · "+p.colorbar.ticks.map(t=>fmt(t[2])).join(", "));
     for(const [key,v] of Object.entries(p.metadata)){
       detail(key,typeof v==="object"?JSON.stringify(v):String(v));
     }
@@ -324,6 +350,11 @@
   function coordinate(t,a,b,scale){
     return scale==="log" ? Math.exp(Math.log(a)+t*(Math.log(b)-Math.log(a))) : a+t*(b-a);
   }
+  function cellIndex(p,x,y){
+    const row=p.cell_bounds.rows.findIndex(([a,b])=>a<=y&&y<b);
+    const col=p.cell_bounds.columns.findIndex(([a,b])=>a<=x&&x<b);
+    return row<0||col<0 ? null : row*p.grid[1]+col;
+  }
   function readCursor(event){
     const [x,y]=position(event);
     const [w,h]=size();
@@ -337,7 +368,15 @@
       if(p.numeric.y)parts.push("Y "+fmt(coordinate(ty,c.y_data_min,c.y_data_max,c.y_scale)));
       if((p.numeric.x && (tx<0||tx>1)) || (p.numeric.y && (ty<0||ty>1)))parts.push(lang?"extrapolated":"超出标定区");
     }
-    $("position").textContent=parts.join("   ·   ");
+    if(p.grid){
+      const idx=cellIndex(p,x,y);
+      if(idx!==null){
+        const val=key=>p.rows[idx][p.columns.indexOf(key)];
+        parts.push(val("row_label")||val("row_index"),val("column_group"),val("column_label")||val("column_index"));
+        parts.push(val("status")==="read" ? (val("printed_text")||fmt(val("color_value"))) : stateText(val("status")));
+      }
+    }
+    $("position").textContent=parts.filter(v=>v!=null&&v!=="").join("   ·   ");
   }
   viewport.onpointerdown=e=>{
     if(!ready||e.button!==0)return;
@@ -361,6 +400,11 @@
     stopDrag();
     if(!click)return;
     const [x,y]=position(e);
+    if(active().grid){
+      const idx=cellIndex(active(),x,y);
+      chooseRow(filtered.includes(idx)?idx:null,false);
+      return;
+    }
     let best=20/scale,index=null;
     for(const i of filtered){
       const pt=active().points[i];
@@ -417,8 +461,10 @@
       r.tabIndex=0;
       r.classList.toggle("active",idx===chosen);
       r.append(node("td",idx+1));
-      for(const value of p.rows[idx]){
-        const td=node("td",value===""?"—":fmt(value),typeof value==="number"?"numeric":"");
+      for(const [j,value] of p.rows[idx].entries()){
+        const display=p.grid && p.columns[j]==="status" ? stateText(value) : fmt(value);
+        const td=node("td",value===""?"—":display,typeof value==="number"?"numeric":"");
+        if(p.grid && p.columns[j]==="status" && !["read","missing"].includes(value))td.className="uncertain";
         td.title=String(value??""); r.append(td);
       }
       r.onclick=()=>chooseRow(idx,true);
@@ -451,11 +497,12 @@
   }
   function setupRows(){
     const p=active();
-    seriesKey=p.columns.indexOf("series");
+    seriesKey=p.columns.indexOf(p.grid?"status":"series");
     const groups=seriesKey<0?[]:[...new Set(p.rows.map(r=>r[seriesKey]).filter(Boolean))];
-    $("series").replaceChildren(new Option(tr("series"),""));
+    $("series").setAttribute("aria-label",tr(p.grid?"cellState":"series"));
+    $("series").replaceChildren(new Option(tr(p.grid?"allCells":"series"),""));
     $("series").hidden=groups.length<2;
-    groups.forEach(name=>$("series").add(new Option(name,name)));
+    groups.forEach(name=>$("series").add(new Option(p.grid?stateText(name)+" ("+p.status_counts[name]+")":name,name)));
     filterRows();
   }
   function select(i){

@@ -76,13 +76,13 @@ def main(argv: list[str] | None = None) -> int:
     p_crop.add_argument("--no-calib", action="store_true")
     p_crop.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
-    p_vec = sub.add_parser("pdf-vector", help="Extract vector curves or bars+error bars from a PDF page.")
+    p_vec = sub.add_parser("pdf-vector", help="Read vector curves, bars, markers, boxes, bands or numeric grids.")
     p_vec.add_argument("pdf", type=Path)
     p_vec.add_argument("--page", type=int, required=True)
     p_vec.add_argument("--rect", type=str, default=None, help="Optional normalized x0,y0,x1,y1")
     p_vec.add_argument(
         "--type",
-        choices=["auto", *VECTOR_OPTIONS],
+        choices=["auto", "matrix", *VECTOR_OPTIONS],
         default=None,
         help="Use auto for curves and bars, or request a specific geometry.",
     )
@@ -110,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     p_zoom.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
     p_ext = sub.add_parser(
-        "extract", help="Extract curves, bars, scatter, ribbons, intervals or points from a JSON job."
+        "extract", help="Read curves, bars, scatter, bands, intervals, heatmaps or marked points."
     )
     p_ext.add_argument("image", type=Path)
     p_ext.add_argument("--type", choices=CHART_TYPES, required=True)

@@ -186,6 +186,8 @@ if FastMCP is not None:
     ) -> dict[str, Any]:
         """Use auto for curves and bars, scatter for markers, box for rectangular box plots,
         curve or ribbon with a series_list for selected paths and optional x_values.
+        Use matrix with shape [rows, columns] for selectable numbers in PDF cells.
+        Matrix reads printed labels, including annotation symbols, independently of color.
         Supply config with calibration, image_size and roi in crop pixels for shared axes.
 
         Validates linear tick calibration with R^2 >= 0.995. Returns ``success=False`` cleanly
@@ -380,6 +382,21 @@ if FastMCP is not None:
         if expected_count is not None:
             cfg["expected_count"] = expected_count
         return run_chart(image_path, "interval", cfg, output_csv=output_csv, verify_image=verify_image)
+
+    @mcp.tool()
+    def extract_heatmap(
+        image_path: str,
+        config: dict[str, Any],
+        output_csv: str | None = None,
+        verify_image: str | None = None,
+    ) -> dict[str, Any]:
+        """Read cell colors against a continuous horizontal or vertical legend.
+        Supply image_size, grid_rect and shape, or explicit row_centers and column_centers.
+        State color_quantity and give colorbar.ticks as [x_pixel, y_pixel, value] triples.
+        Verify missing_cells visually using one-based [row, column] pairs. Inspect status
+        for unresolved cells. Printed numeric labels require PDF matrix mode instead.
+        """
+        return run_chart(image_path, "heatmap", config, output_csv=output_csv, verify_image=verify_image)
 
     @mcp.tool()
     def digitize_batch(manifest_path: str, output_dir: str, reuse_from: str | None = None) -> dict[str, Any]:

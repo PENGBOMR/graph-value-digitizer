@@ -21,6 +21,7 @@ import pymupdf
 from .core import AxisCalibration, write_records_csv
 from .extractors import _record_error_endpoints, prepare_calibration_view, render_verification_overlay
 from .vector_features import OPTIONS, read_features
+from .matrix import read_matrix
 from .vector_markers import has_marker_series
 from .vector_geometry import Panel, rgb255 as _rgb_tuple_255
 
@@ -1282,7 +1283,8 @@ def extract_pdf_vector_plot(
 ) -> dict[str, Any]:
     """Read curves and bars or explicitly request an individual kind of vector geometry.
 
-    Uses PDF vector geometry + embedded tick-label text to calibrate linear or log10 axes
+    In matrix mode, read selectable text inside a supplied grid or repeated PDF tiles.
+    Other modes use PDF vector geometry + embedded tick-label text to calibrate linear or log10 axes
     automatically (requires tick regression R^2 >= 0.995) and reads vector vertices
     (including cubic Beziers and monochrome curves) and vertical/horizontal bar heights
     (colored, grayscale, black, white, or outlined) with single/compound/colored error bars.
@@ -1292,7 +1294,7 @@ def extract_pdf_vector_plot(
     cfg = {} if config is None else config
     if not isinstance(cfg, dict) or not isinstance(cfg.get("metadata",{}),dict):
         raise ValueError("PDF config and metadata must be objects")
-    if chart_type not in ("auto", *OPTIONS):
+    if chart_type not in ("auto", "matrix", *OPTIONS):
         raise ValueError(f"Unknown PDF geometry {chart_type!r}")
     if chart_type == "auto" and cfg.keys() - {"expected_count","metadata"}:
         raise ValueError("Choose an explicit PDF type to use feature options")
@@ -1325,6 +1327,8 @@ def extract_pdf_vector_plot(
             for d in page.get_drawings()
             if d.get("rect") is not None and _rect_overlaps(d["rect"], region)
         ]
+        if chart_type == "matrix":
+            return read_matrix(page, panel, drawings, cfg, _parse_number, output_csv, verify_image, original_image)
         if chart_type != "auto" and "calibration" in cfg:
             return read_features(page,panel,drawings,chart_type,cfg,output_csv,verify_image,original_image)
         if len(drawings) < 2:

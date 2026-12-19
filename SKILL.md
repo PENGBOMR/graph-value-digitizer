@@ -2,10 +2,10 @@
 name: graph-value-digitizer
 description: >-
   Extract calibrated data from scientific PDF figures, image plots, or native PDF tables.
-  Use for curves, bands, bars, error bars, scatter plots, box plots, forest plots,
+  Use for curves, bands, bars, error bars, scatter plots, box plots, forest plots, heatmaps, numeric grids,
   and repeatable multi-panel digitization with CSV, JSON and review overlays.
   Supports English and Chinese captions. 论文图表提数、曲线数字化、柱状图与误差棒、
-  森林图、箱线图、置信带、散点提数、批量提取、Meta 分析图表读数、GetData、WebPlotDigitizer。
+  森林图、箱线图、置信带、散点提数、热图数字、色标估读、批量提取、Meta 分析图表读数、GetData、WebPlotDigitizer。
 ---
 
 # Graph Value Digitizer
@@ -17,6 +17,7 @@ Use the printed table or labels when they give the requested values directly. Ot
 Run `python -B -m graph_digitizer.cli --version` **from the folder containing this file** to use this copy. Use absolute input and output paths when changing directories. The examples use the equivalent installed command `graph-digitizer`. If dependencies are missing, install the core with `python -m pip install -e .` in an appropriate environment. The GUI is optional. A local MCP server is available via `python -B -m graph_digitizer.mcp_server`.
 
 - **PDF**. Inspect only relevant pages if known. Match the caption, units, footnotes, multipliers, and panel letter against the page preview. Check cell boundaries and column labels in extracted tables. Scans require visual reading or calibration.
+- **Numeric grids or heatmaps**. Read [grid jobs](references/grid-jobs.md). Use `pdf-vector --type matrix` for selectable cell labels. Use `extract --type heatmap` for a continuous color scale and specify the quantity it represents. The printed number and the fill may encode different variables. Verify white cells individually. Preserve confirmed missing cells and annotations.
 - **Image**. Go straight to calibration. Work on the original resolution. Use one crop per panel and one calibration per distinct pair of axes.
 - **Several panels**. First calibrate and check a representative panel. Use `batch --reuse-from` with a fresh output directory to resume an interrupted run. Use `verify-run <directory> --manifest <original-manifest>` to check the sources and recorded outputs. See [batch jobs](references/batch.md) for a reproducible manifest, per-panel outputs and the offline review index.
 - **Printed statistical intervals or box plots**. Check the caption before assigning statistical meaning. See [chart jobs](references/chart-jobs.md) for input examples, units and missing endpoints.
@@ -64,7 +65,7 @@ Use `--strict` on `extract` and `pdf-vector` in scripts that need an exit code f
 Choose `curve`, `ribbon`, `bar` or `scatter` for colored geometry (`extract_chart_series`). Use `points` for marked locations (`digitize_agent_points`) and `interval` for point estimates with bounds (`digitize_agent_intervals`). Try `interval_style` for distinct filled markers with same-color capped lines. For overlapping, incomplete or multicolor intervals supply `pixel_intervals`. Read the relevant [configuration examples](references/chart-jobs.md) before preparing a job. Use distinct output names for each attempt.
 
 1. Inspect the returned status, counts, tick residuals and warnings. Check for missing groups, duplicate markers, and gaps. A generated overlay is not a visual review.
-2. Open each verification image alongside its source. Check reference ticks, axis direction, masks, legend colors, bar ends, interval caps, and the first, middle and last visible values of each series. Check a non-reference tick or printed value independently where available. For tables compare headers and cells with the page.
+2. Open each verification image alongside its source. Check reference ticks, axis direction, masks, legend colors, bar ends, interval caps, and the first, middle and last visible values of each series. Check a non-reference tick or printed value independently where available. For tables compare headers and cells with the page. For grids inspect the row and column order, the legend, cell statuses and read_count.
 3. Correct bad calibration, colors, crop or masks and inspect again. If a feature remains ambiguous, leave it missing and identify it. Do not infer a missing error bound, convert a whisker to an extreme, or treat a band's geometric centre as the reported mean.
 4. For a batch, open `review.html` with all numbered folders beside it. Switch between original and overlay and locate rows on the plot. Notes and decisions can be saved and imported as a separate review JSON. A successful extraction is still pending until reviewed. Do not mark panels accepted on behalf of a user who asked to review them personally.
 5. Deliver CSV, JSON and overlay paths with the source, page, panel, units, method, any unresolved points and the scope of visual checks. Distinguish graphical reading precision from study uncertainty. Round to the precision supported by the chart.

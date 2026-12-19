@@ -1,8 +1,16 @@
-# Graph Value Digitizer 0.8
+# Graph Value Digitizer 0.9
 
-从论文 PDF 和二维图表提取数据，导出 CSV、JSON 和叠加在原图上的复核标记。支持中文、英文图注与表格、曲线、阴影带、散点、横竖柱图、误差棒、箱线图和森林图。
+从论文 PDF 和二维图表提取数据，导出 CSV、JSON 和叠加在原图上的复核标记。支持中文、英文图注与表格、曲线、阴影带、散点、横竖柱图、误差棒、箱线图、森林图和热图。
 
 *Digitize scientific plots and PDF tables locally with calibrated coordinates, reproducible batch jobs and visual checks.*
+
+[安装](#快速安装) · [命令和工具](#命令和工具) · [单图配置](references/chart-jobs.md) · [PDF 矢量图](references/vector-jobs.md) · [热图配置](references/grid-jobs.md) · [批量提取与复核](references/batch.md)
+
+## 0.9 的新功能
+
+- 用 `pdf-vector --type matrix` 读取 PDF 热图中可选中的数字，保留行列名、列分组、百分号和星号。空格、真实的 0、低于检出限的写法分开处理。
+- 用 `extract --type heatmap` 按连续色标估读底色。格内数字和底色可能表示不同的量，例如均值和相对对照组的差值。请核对图注，分别保存两份结果。
+- 复核页可以按读数状态筛选格子，悬停查看内容，点击定位表格行。相同颜色对应多个刻度、接近边界又无法确认或颜色混杂时，数值留空。详见[热图示例](references/grid-jobs.md)。
 
 ## 0.8 的新功能
 
@@ -35,7 +43,9 @@
 - **批量处理**。同一份清单可以混合 PDF 矢量图、指定页面裁切图和图片。每个子图保存参数、来源、结果和复核图，离线网页集中显示缺图、漏组和数量不符的情况。单图失败后继续处理下一张。
 - **复核要求**。拟合优度不能判断刻度倍率、单位或图例是否读对。矢量路径也会有排版和坐标换算误差。生成复核图后仍需对照原图检查。
 
-## 支持的提取能力（13 个 MCP 工具，8 个 CLI 子命令）
+## 命令和工具
+
+14 个 MCP 工具和 8 个命令行子命令提供以下操作。
 
 所有 CLI 子命令均内置 Windows UTF-8 控制台安全输出，并支持 `--json-out <path>` 将完整 UTF-8 JSON 结果写入文件。
 
@@ -43,6 +53,8 @@
 |---|---|---|---|
 | 整篇论文 PDF 扫描中英文图表与三线表 | `pdf_inspect_figures` | `pdf-inspect` | 高清图裁切 PNG、整页预览、中英文图注清单、表格 CSV |
 | 多面板子图（Panel a/b/c）超清裁切 | `pdf_crop_panel` | `pdf-crop` | 350 DPI 子图 PNG + 自动附带标定网格图 `*_calib.png` |
+| PDF 格内数字 | `pdf_extract_vector_plot` | `pdf-vector --type matrix` | 数字、原文、标记、行列与缺失状态 |
+| 连续色标热图 | `extract_heatmap` | `extract --type heatmap` | 底色对应的估值、色差、匹配范围和未读原因 |
 | 矢量箱线图、指定曲线和阴影带 | `pdf_extract_vector_plot` | `pdf-vector --type box\|curve\|ribbon` | [按图形选取及指定横坐标](references/vector-jobs.md) |
 | 矢量散点与横纵误差线 | `pdf_extract_vector_plot` | `pdf-vector --type scatter` | 标记中心、端点、形状和图上位置 |
 | 现代矢量 PDF 曲线 / 柱状图+误差棒直提 | `pdf_extract_vector_plot` | `pdf-vector` | CSV（混合面板含 `element_type`）+ 线性/对数拟合 $R^2$ + `*_verify.png` |
@@ -59,7 +71,7 @@
 
 ## 快速安装
 
-要求：**Python 3.11+**。V0.3 已将 `PySide6` 移入可选依赖 `.[gui]`，核心 CLI、MCP Server 与无头 CI 环境无需安装 Qt。
+要求 **Python 3.11+**。已下载完整安装包时，解压并进入含 `SKILL.md` 的文件夹，跳过下方的 `git clone` 和 `cd`。V0.3 已将 `PySide6` 移入可选依赖 `.[gui]`，核心 CLI、MCP Server 与无头 CI 环境无需安装 Qt。
 
 ```bash
 git clone https://github.com/PENGBOMR/graph-value-digitizer.git
@@ -104,7 +116,7 @@ graph-digitizer calib-view ./work/page_02_fig_01.png --out ./work/fig2_calib.png
 # 4. 对刻度或箱线图关键点做 4x 放大读数
 graph-digitizer zoom ./work/page_02_fig_01.png --box 40,420,140,520 --out ./work/origin_zoom.png
 
-# 5. 执行提取并生成复核图（--type 支持 curve | bar | scatter | ribbon | points | interval）
+# 5. 执行提取并生成复核图（--type 支持 curve | bar | scatter | ribbon | points | interval | heatmap）
 graph-digitizer extract ./work/page_02_fig_01.png --type bar --config job.json \
   --out-csv ./work/fig2_bars.csv --verify ./work/fig2_verify.png
 ```
@@ -134,7 +146,7 @@ MCP Server 使用 stdio 通信，无需监听网络端口：
 python -m graph_digitizer.mcp_server
 ```
 
-参考 [codex_config.example.toml](./codex_config.example.toml) 或 [mcp_config.example.json](./mcp_config.example.json) 填入本机虚拟环境 Python 与项目路径后，客户端将自动挂载全部 13 个工具。更多架构细节见 [docs/ARCHITECTURE_ZH.md](./docs/ARCHITECTURE_ZH.md)。
+参考 [codex_config.example.toml](./codex_config.example.toml) 或 [mcp_config.example.json](./mcp_config.example.json) 填入本机虚拟环境 Python 与项目路径后，客户端将自动挂载全部 14 个工具。更多架构细节见 [docs/ARCHITECTURE_ZH.md](./docs/ARCHITECTURE_ZH.md)。
 
 ### 方式三：可选 PySide6 桌面界面
 

@@ -44,6 +44,8 @@ def _records(result: dict) -> list[dict]:
 
 def _locations(result: dict) -> list:
     """Image coordinates in CSV order. Omit a location rather than guess it."""
+    if result.get("chart_type") in {"matrix", "heatmap"}:
+        return [[round(r["x_pixel"], 3), round(r["y_pixel"], 3)] for r in _records(result)]
     if not result.get("calibration"):
         return []
     axis = AxisCalibration.from_dict(result["calibration"])
@@ -105,6 +107,10 @@ def review_panel(folder: Path, item: dict, result: dict) -> dict:
         "metadata": result.get("metadata", {}),
         "has_original": original.is_file(),
         "calibration": result.get("calibration"),
+        "grid": result.get("shape"),
+        "cell_bounds": result.get("cell_bounds"),
+        "colorbar": result.get("colorbar"),
+        "status_counts": result.get("status_counts"),
         "numeric": result.get("numeric_axes", {"x": True, "y": True}),
         "coverage": result.get("x_coverage", {}),
         "columns": fields,

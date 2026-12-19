@@ -83,7 +83,7 @@ section{min-width:0;background:white;border:1px solid var(--hair);border-radius:
 #pin{position:absolute;transform:translate(-50%,-50%);height:20px;width:20px;border:2px solid #e84a19;box-shadow:0 0 0 2px #fff,0 1px 2px 3px #15261e44;border-radius:99px;pointer-events:none}
 #empty{display:grid;place-items:center;position:absolute;inset:0;padding:24px;text-align:center}
 .readout{min-height:38px;font-size:12px;padding:8px 14px;flex-wrap:wrap}
-#position{color:var(--muted)}
+#position{color:var(--muted);overflow-wrap:anywhere;max-width:100%}
 #review{padding:17px;align-self:stretch;min-height:428px;max-height:max(465px,calc(43vh + 94px));overflow-y:auto}
 .guide{margin:10px 0 14px;font-size:13px;line-height:1.6;color:#536962}
 #messages{font-size:12px;line-height:1.55;margin:10px 0 14px;padding:10px;background:var(--warn);color:var(--amber);border-radius:7px;max-height:136px;overflow:auto;overflow-wrap:anywhere}
@@ -112,6 +112,7 @@ th{font-size:12px;background:#f4f7f5;position:sticky;top:0;z-index:1;color:#4c62
 tr>:first-child{width:48px;color:var(--muted)}
 td{max-width:320px;overflow:hidden;text-overflow:ellipsis}
 td.numeric,th.numeric{text-align:right}
+td.uncertain{color:#8a3617;background:#fff2e4}
 tr[data-row]{cursor:pointer}
 tr[data-row]:hover{background:#f5f9f7}
 tr[data-row].active{background:var(--soft);color:var(--accent)}

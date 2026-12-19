@@ -25,6 +25,7 @@ from .extractors import (
     render_verification_overlay,
 )
 from .intervals import digitize_intervals
+from .heatmap import read_heatmap
 from .sampling import at_positions, report_missing
 
 _AUTO = {
@@ -33,7 +34,7 @@ _AUTO = {
     "scatter": extract_scatter_points,
     "bar": extract_bar_chart,
 }
-CHART_TYPES = (*_AUTO, "points", "interval")
+CHART_TYPES = (*_AUTO, "points", "interval", "heatmap")
 _COMMON = {"calibration", "exclude_boxes", "metadata", "expected_count", "output_csv", "verify_image"}
 _TRACK = {"samples", "track_continuity", "x_values", "frame_inset"}
 _ERROR = {"error_bar_color", "error_bar_tolerance", "detect_error_bars"}
@@ -179,12 +180,17 @@ def run_chart(
 ) -> dict[str, Any]:
     """Extract a single panel. Only explicitly supplied output arguments cause writes."""
     kind = chart_type.strip().lower()
-    names = _validate_options(config, kind)
-    axis, diagnostics = calibrate_axes(config["calibration"])
     source = Path(image_path).resolve()
     paths = [source] + [Path(p).resolve() for p in (output_csv, verify_image, original_image) if p]
     if len(paths) != len(set(paths)):
         raise ValueError("Input image, CSV and verification image must be distinct paths")
+    if kind == "heatmap":
+        result = read_heatmap(
+            source, config, output_csv=output_csv, verify_image=verify_image, original_image=original_image
+        )
+        return {"version": __version__, **result}
+    names = _validate_options(config, kind)
+    axis, diagnostics = calibrate_axes(config["calibration"])
     img = load_image_rgb(source)
     h, w = img.shape[:2]
     if original_image:

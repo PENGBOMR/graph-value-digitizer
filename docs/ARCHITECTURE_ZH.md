@@ -18,24 +18,27 @@
 - `graph_digitizer/vector_geometry.py` 处理页面坐标与裁切图像素的换算。`vector_features.py` 按图形类型分派任务，`vector_markers.py` 单独提取散点和误差端点。`vector_boxes.py` 读取矩形箱线图，`vector_traces.py` 处理单值曲线与阴影带，`sampling.py` 按指定横坐标读数并记录缺失位置。
 - `graph_digitizer/pdf_extract.py`：中英文图注发现、300–350 DPI 图区与子图裁切、原生与三线表 CSV 导出、矢量 PDF 坐标轴拟合（含 `x_scale`/`y_scale`/`bar_orientation` 输出）及柱状图/误差棒/贝塞尔与单色曲线/混合面板直提。
 - `graph_digitizer/extractors.py`：像素标尺图、4 倍放大镜、遮罩排除（`exclude_boxes`）、多曲线追踪、垂直/水平及描边柱状图与误差棒、置信带（`extract_curve_band`）、散点图、保留 `group`/`stat` 元数据的点读换算及复核图渲染。
+- `graph_digitizer/grid.py` 记录格子位置、行列名与缺失项。`matrix.py` 从 PDF 格子中读取可选文字。`heatmap.py` 根据用户标出的连续色标估读底色，保留无法确定单个数值的格子。
 - `graph_digitizer/jobs.py` 让命令行和 MCP 共用同一套读图、校准、数量核对与输出步骤。
 - `graph_digitizer/intervals.py` 处理区间中心与端帽，区分缺失端点、正反轴和对数轴。
 - `graph_digitizer/review_page.py` 按 CSV 的行序计算图上坐标，将数据与本地 `review/` 下的页面、样式和交互代码一起写入离线复核页。
 - `graph_digitizer/receipts.py` 记录每张图的输入和结果，检查是否可以沿用上次读数。`bar_edges.py` 测量柱状图的边线和误差端帽。
 - `graph_digitizer/batch.py` 按清单逐图提取，生成本地复核页并保留失败记录。
 - `graph_digitizer/cli.py`：命令行入口（`graph-digitizer` / `python -m graph_digitizer.cli`），内置 Windows UTF-8 控制台安全配置、BOM 兼容 JSON 读取与全子命令 `--json-out` 输出。
-- `graph_digitizer/mcp_server.py`：stdio 本地 MCP Server，提供 13 个工具并保留 V0.1/V0.2 接口。
+- `graph_digitizer/mcp_server.py`：stdio 本地 MCP Server，提供 14 个工具并保留 V0.1/V0.2 接口。
 - `graph_digitizer/gui.py`：可选的 PySide6 桌面交互界面，采用延迟导入保护；未安装 `.[gui]` 时仅在启动 GUI 或访问 Qt 类时抛出清晰 `ImportError`，不影响核心包、CLI 和 MCP Server 导入运行。
 - `SKILL.md`：面向多模态 Agent 的 任务入口，`references/` 存放配置和批量提取说明。
 - `tests/`：纯合成数据回归测试套件与标准库仓库体检脚本 `tests/check_repo_hygiene.py`。
 
-## 3. 13 个 MCP 工具与 8 个 CLI 子命令对照
+## 3. 14 个 MCP 工具与 8 个 CLI 子命令对照
 
 | 阶段 | MCP 工具 | CLI 子命令 | 主要参数 / 能力 |
 |---|---|---|---|
 | PDF 发现与表格 | `pdf_inspect_figures` | `pdf-inspect` | `--out-dir`、`--pages`、`--dpi`、`--no-tables`、`--json-out`；中英文图注与三线表 |
 | 子图高清裁切 | `pdf_crop_panel` | `pdf-crop` | `--page`、`--rect`、`--out`、`--pts`、`--dpi`、`--no-calib`、`--json-out` |
 | PDF 矢量直提 | `pdf_extract_vector_plot` | `pdf-vector` | `--page`、`--rect`、`--out-csv`、`--verify`、`--dpi`、`--json-out`；输出 `x_scale`/`y_scale`/`bar_orientation` |
+| PDF 格内文字 | `pdf_extract_vector_plot` | `pdf-vector --type matrix` | 按矩形识别格子，也可提供格子位置 |
+| 连续色标估读 | `extract_heatmap` | `extract --type heatmap` | [色标、格子和缺失值设置](../references/grid-jobs.md) |
 | 视觉标定辅助 | `chart_calibration_view` | `calib-view` | `--out`、`--grid-step`、`--roi`、`--json-out` |
 | 亚像素放大 | `chart_zoom_region` | `zoom` | `--box`、`--out`、`--scale`、`--grid-step`、`--json-out` |
 | 多图型光栅提取 | `extract_chart_series` | `extract --type curve\|bar\|scatter\|ribbon` | `--config`、`--out-csv`、`--verify`、`--json-out`；支持 `exclude_boxes`、`bar_mode`、`require_baseline_anchor` |
