@@ -8,16 +8,31 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .core import AxisCalibration, calibrate_axes, load_image_rgb, save_image_rgb, validate_calibration_options, write_records_csv
+from .core import (
+    AxisCalibration,
+    calibrate_axes,
+    load_image_rgb,
+    save_image_rgb,
+    validate_calibration_options,
+    write_records_csv,
+)
 from .extractors import (
-    digitize_pixel_points, extract_bar_chart, extract_curve_band, extract_multi_curves,
-    extract_scatter_points, render_verification_overlay,
+    digitize_pixel_points,
+    extract_bar_chart,
+    extract_curve_band,
+    extract_multi_curves,
+    extract_scatter_points,
+    render_verification_overlay,
 )
 from .intervals import digitize_intervals
 from .sampling import at_positions, report_missing
 
-_AUTO = {"curve": extract_multi_curves, "ribbon": extract_curve_band,
-         "scatter": extract_scatter_points, "bar": extract_bar_chart}
+_AUTO = {
+    "curve": extract_multi_curves,
+    "ribbon": extract_curve_band,
+    "scatter": extract_scatter_points,
+    "bar": extract_bar_chart,
+}
 CHART_TYPES = (*_AUTO, "points", "interval")
 _COMMON = {"calibration", "exclude_boxes", "metadata", "expected_count", "output_csv", "verify_image"}
 _TRACK = {"samples", "track_continuity", "x_values", "frame_inset"}
@@ -26,14 +41,22 @@ _OPTIONS = {
     "curve": _TRACK,
     "ribbon": _TRACK | {"min_band_height"},
     "scatter": _ERROR | {"min_area", "max_area"},
-    "bar": _ERROR | {"orientation", "baseline_data", "bar_mode", "require_baseline_anchor",
-                     "min_bar_width", "min_bar_height", "category_labels"},
+    "bar": _ERROR
+    | {
+        "orientation",
+        "baseline_data",
+        "bar_mode",
+        "require_baseline_anchor",
+        "min_bar_width",
+        "min_bar_height",
+        "category_labels",
+    },
 }
 _SERIES_OPTIONS = {
     "curve": {"max_gap"},
     "ribbon": {"max_gap", "line_color", "line_tolerance", "max_internal_gap"},
     "scatter": set(),
-    "bar": {"bar_mode", "mode", "outline_color", "outline_tolerance", "require_baseline_anchor"},
+    "bar": {"bar_mode", "mode", "outline_color", "outline_tolerance", "require_baseline_anchor", "edge_mode"},
 }
 _CSV_SKIP = {"bar_box", "err_top_pixel", "err_bottom_pixel", "err_left_pixel", "err_right_pixel"}
 
@@ -69,7 +92,14 @@ def _validate_options(cfg: dict, kind: str) -> list[str]:
     for key in ("track_continuity", "require_baseline_anchor", "detect_error_bars"):
         if key in cfg and type(cfg[key]) is not bool:
             raise ValueError(f"{key} must be a JSON boolean")
-    for key in ("min_area", "max_area", "min_bar_width", "min_bar_height", "min_band_height", "expected_count"):
+    for key in (
+        "min_area",
+        "max_area",
+        "min_bar_width",
+        "min_bar_height",
+        "min_band_height",
+        "expected_count",
+    ):
         if key in cfg and (type(cfg[key]) is not int or cfg[key] < 1):
             raise ValueError(f"{key} must be a positive integer")
     if "x_values" in cfg and (cfg.get("samples") is not None or cfg["x_values"] is None):
@@ -119,8 +149,10 @@ def _check_manual(rows, width, height, boxes, kind, horizontal, axis) -> list[st
 def _pixel_sensitivity(axis: AxisCalibration, row: dict, kind: str) -> dict:
     """Numerical effect of shifting each read position by one pixel, NOT study uncertainty."""
     bounds = {}
-    coordinates = {"x": "x", "y": "y"} if kind == "points" else dict.fromkeys(
-        ("estimate", "low", "high"), "x" if row["orientation"] == "horizontal" else "y"
+    coordinates = (
+        {"x": "x", "y": "y"}
+        if kind == "points"
+        else dict.fromkeys(("estimate", "low", "high"), "x" if row["orientation"] == "horizontal" else "y")
     )
     for key, a in coordinates.items():
         value = row[key]
@@ -136,21 +168,27 @@ def _pixel_sensitivity(axis: AxisCalibration, row: dict, kind: str) -> dict:
     return bounds
 
 
-def run_chart(image_path: str | Path, chart_type: str, config: dict[str, Any], *,
-              output_csv: str | Path | None = None, verify_image: str | Path | None = None,
-              original_image: str | Path | None = None) -> dict[str, Any]:
+def run_chart(
+    image_path: str | Path,
+    chart_type: str,
+    config: dict[str, Any],
+    *,
+    output_csv: str | Path | None = None,
+    verify_image: str | Path | None = None,
+    original_image: str | Path | None = None,
+) -> dict[str, Any]:
     """Extract a single panel. Only explicitly supplied output arguments cause writes."""
     kind = chart_type.strip().lower()
     names = _validate_options(config, kind)
     axis, diagnostics = calibrate_axes(config["calibration"])
     source = Path(image_path).resolve()
-    paths = [source] + [Path(p).resolve() for p in (output_csv, verify_image,original_image) if p]
+    paths = [source] + [Path(p).resolve() for p in (output_csv, verify_image, original_image) if p]
     if len(paths) != len(set(paths)):
         raise ValueError("Input image, CSV and verification image must be distinct paths")
     img = load_image_rgb(source)
     h, w = img.shape[:2]
     if original_image:
-        save_image_rgb(img,original_image)
+        save_image_rgb(img, original_image)
     boxes = config.get("exclude_boxes")
     warnings = []
     for a, info in diagnostics.items():
@@ -161,13 +199,13 @@ def run_chart(image_path: str | Path, chart_type: str, config: dict[str, Any], *
     coverage = {}
     if kind in _AUTO:
         options = {k: v for k, v in config.items() if k not in _COMMON}
-        requested=options.pop("x_values", None)
+        requested = options.pop("x_values", None)
         if requested is not None:
-            options["samples"]=None
-            options.setdefault("frame_inset",0)
+            options["samples"] = None
+            options.setdefault("frame_inset", 0)
         records = _AUTO[kind](img, axis, exclude_boxes=boxes, **options)
         if requested is not None:
-            records,coverage=at_positions(records,requested,axis,names)
+            records, coverage = at_positions(records, requested, axis, names)
         overlay_key = {"curve": "curves", "ribbon": "ribbons", "bar": "bars", "scatter": "scatters"}[kind]
         counts = Counter(r["series"] for r in records)
         missing = [name for name in names if not counts[name]]
@@ -182,10 +220,12 @@ def run_chart(image_path: str | Path, chart_type: str, config: dict[str, Any], *
                         r["category"] = None
                 missing.extend(sorted(mismatched))
         if kind == "ribbon":
-            inferred=sum(r["mid_source"]!="line" for r in records)
+            inferred = sum(r["mid_source"] != "line" for r in records)
             if inferred:
-                warnings.append(f"{inferred} y_mid values use a geometric midpoint in whole or part. "
-                                "Check mid_source. Do not treat these values as reported means.")
+                warnings.append(
+                    f"{inferred} y_mid values use a geometric midpoint in whole or part. "
+                    "Check mid_source. Do not treat these values as reported means."
+                )
         if config.get("roi"):
             l, t, r, b = config["roi"]
             x0, y0, x1, y1 = axis.plot_box()
@@ -194,12 +234,20 @@ def run_chart(image_path: str | Path, chart_type: str, config: dict[str, Any], *
     elif kind == "interval" and "interval_style" in config:
         from .intervals import detect_intervals
 
-        records, notices = detect_intervals(img, axis, interval_style=config["interval_style"],
-                                            orientation=config.get("orientation", "horizontal"),
-                                            exclude_boxes=boxes, roi=config.get("roi"))
+        records, notices = detect_intervals(
+            img,
+            axis,
+            interval_style=config["interval_style"],
+            orientation=config.get("orientation", "horizontal"),
+            exclude_boxes=boxes,
+            roi=config.get("roi"),
+        )
         warnings.extend(notices)
-        warnings.extend(_check_manual(records, w, h, boxes, kind,
-                                      config.get("orientation", "horizontal") == "horizontal", axis))
+        warnings.extend(
+            _check_manual(
+                records, w, h, boxes, kind, config.get("orientation", "horizontal") == "horizontal", axis
+            )
+        )
         missing = notices
         overlay_key = "intervals"
     else:
@@ -215,29 +263,38 @@ def run_chart(image_path: str | Path, chart_type: str, config: dict[str, Any], *
             if any(r["low"] is None or r["high"] is None for r in records):
                 warnings.append("Some intervals have only one observed endpoint. Missing endpoints are null.")
         missing = []
-    x_complete = report_missing(coverage,warnings)
+    x_complete = report_missing(coverage, warnings)
     expected = config.get("expected_count")
     if expected is not None and expected != len(records):
         warnings.append(f"Expected {expected} records, found {len(records)}.")
     if not records:
         warnings.append("No records extracted. Check the crop, colors and masks.")
     result = {
-        "version": __version__, "image_path": str(source), "image_size": [w, h], "chart_type": kind,
-        "calibration": axis.to_dict(), "axis_diagnostics": diagnostics,
-        "metadata": config.get("metadata", {}), "warnings": warnings,
+        "version": __version__,
+        "image_path": str(source),
+        "image_size": [w, h],
+        "chart_type": kind,
+        "calibration": axis.to_dict(),
+        "axis_diagnostics": diagnostics,
+        "metadata": config.get("metadata", {}),
+        "warnings": warnings,
         "success": bool(records) and not missing and x_complete and expected in (None, len(records)),
-        "review_required": True, "record_count": len(records), "records": records,
-        "output_csv": None, "verify_image": None,
+        "review_required": True,
+        "record_count": len(records),
+        "records": records,
+        "output_csv": None,
+        "verify_image": None,
     }
     if coverage:
-        result["x_coverage"]=coverage
+        result["x_coverage"] = coverage
     if kind in {"interval", "points"}:
         result["one_pixel_ranges"] = [_pixel_sensitivity(axis, row, kind) for row in records]
     # Refuse non-portable NaN/Infinity before writing any rows.
     json.dumps(result, allow_nan=False)
     if verify_image:
-        overlay = render_verification_overlay(img, axis, verify_image,
-                                              exclude_boxes=boxes, **{overlay_key: records})
+        overlay = render_verification_overlay(
+            img, axis, verify_image, exclude_boxes=boxes, **{overlay_key: records}
+        )
         result["verify_image"] = str(overlay.resolve())
     if output_csv:
         # Keep the existing default CSV columns for raster ribbons.

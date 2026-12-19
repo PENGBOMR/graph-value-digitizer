@@ -14,6 +14,7 @@ import numpy as np
 from PIL import Image
 
 from .core import AxisCalibration
+from .receipts import ASSETS, digest
 
 
 def _csv_rows(path: Path, result: dict) -> tuple[list[str], list[list[Any]]]:
@@ -76,25 +77,23 @@ def _locations(result: dict) -> list:
     return points
 
 
-def _digest(path: Path) -> str:
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
-
-
 def review_panel(folder: Path, item: dict, result: dict) -> dict:
     """Only use fixed, generated filenames in links and image sources."""
     original = folder / "panel.png"
     overlay = folder / "verify.png"
     table = folder / "data.csv"
-    fields, values = _csv_rows(table, result)
-    if original.is_file() and overlay.is_file():
+    discarded = "record_count" not in result
+    fields,values=([],[]) if discarded else _csv_rows(table,result)
+    if discarded:
+        item["has_data"]=item["has_overlay"]=False
+    if not discarded and original.is_file() and overlay.is_file():
         with Image.open(original) as src, Image.open(overlay) as check:
             if src.size != check.size:
                 raise ValueError("Original and overlay image dimensions differ")
     job = result.get("job", {})
     assets = {
-        name: _digest(folder / name)
-        for name in ("panel.png", "verify.png", "data.csv", "result.json")
+        name: digest(folder / name)
+        for name in ASSETS
         if (folder / name).is_file()
     }
     return {

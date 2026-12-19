@@ -18,7 +18,7 @@ Run `python -B -m graph_digitizer.cli --version` **from the folder containing th
 
 - **PDF**. Inspect only relevant pages if known. Match the caption, units, footnotes, multipliers, and panel letter against the page preview. Check cell boundaries and column labels in extracted tables. Scans require visual reading or calibration.
 - **Image**. Go straight to calibration. Work on the original resolution. Use one crop per panel and one calibration per distinct pair of axes.
-- **Several panels**. First calibrate and check a representative panel. See [batch jobs](references/batch.md) for a reproducible manifest, per-panel outputs and the offline review index.
+- **Several panels**. First calibrate and check a representative panel. Use `batch --reuse-from` with a fresh output directory to resume an interrupted run. Use `verify-run <directory> --manifest <original-manifest>` to check the sources and recorded outputs. See [batch jobs](references/batch.md) for a reproducible manifest, per-panel outputs and the offline review index.
 - **Printed statistical intervals or box plots**. Check the caption before assigning statistical meaning. See [chart jobs](references/chart-jobs.md) for input examples, units and missing endpoints.
 
 ## PDF panels
@@ -58,6 +58,8 @@ Supply at least two distinct [pixel, value] pairs per axis. Prefer widely spaced
 ```sh
 graph-digitizer extract panel.png --type curve --config job.json --out-csv work/data.csv --verify work/verify.png --json-out work/result.json
 ```
+
+Use `--strict` on `extract` and `pdf-vector` in scripts that need an exit code for incomplete extraction. Partial results still require inspection.
 
 Choose `curve`, `ribbon`, `bar` or `scatter` for colored geometry (`extract_chart_series`). Use `points` for marked locations (`digitize_agent_points`) and `interval` for point estimates with bounds (`digitize_agent_intervals`). Try `interval_style` for distinct filled markers with same-color capped lines. For overlapping, incomplete or multicolor intervals supply `pixel_intervals`. Read the relevant [configuration examples](references/chart-jobs.md) before preparing a job. Use distinct output names for each attempt.
 

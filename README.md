@@ -1,8 +1,15 @@
-# Graph Value Digitizer 0.7
+# Graph Value Digitizer 0.8
 
 从论文 PDF 和二维图表提取数据，导出 CSV、JSON 和叠加在原图上的复核标记。支持中文、英文图注与表格、曲线、阴影带、散点、横竖柱图、误差棒、箱线图和森林图。
 
 *Digitize scientific plots and PDF tables locally with calibrated coordinates, reproducible batch jobs and visual checks.*
+
+## 0.8 的新功能
+
+- 长批次中断后，向新目录重跑并加 `--reuse-from`。程序核对原图、设置、代码、依赖版本和上次的结果文件。只复用一致且完整的读数。未完成、已损坏或条件改变的子图会重新提取。
+- `verify-run` 检查文件是否变动和各图是否提全。加 `--manifest` 可以再比对源文件。核对文件不能代替对照原图检查数值。
+- 识别带深色描边的彩色柱时，程序检查顶边和两侧边线，按边线中心读数。灰色填充也会列在标定图的色板里。粗边框不应计作另一端误差线。
+- `extract` 和 `pdf-vector` 可加 `--strict`，提取不全时仍保留部分结果，同时返回退出码 1。JSON 配置不接受重复键和非有限数。
 
 ## 0.7 的新功能
 
@@ -28,7 +35,7 @@
 - **批量处理**。同一份清单可以混合 PDF 矢量图、指定页面裁切图和图片。每个子图保存参数、来源、结果和复核图，离线网页集中显示缺图、漏组和数量不符的情况。单图失败后继续处理下一张。
 - **复核要求**。拟合优度不能判断刻度倍率、单位或图例是否读对。矢量路径也会有排版和坐标换算误差。生成复核图后仍需对照原图检查。
 
-## 支持的提取能力（12 个 MCP 工具，7 个 CLI 子命令）
+## 支持的提取能力（13 个 MCP 工具，8 个 CLI 子命令）
 
 所有 CLI 子命令均内置 Windows UTF-8 控制台安全输出，并支持 `--json-out <path>` 将完整 UTF-8 JSON 结果写入文件。
 
@@ -44,6 +51,7 @@
 | 多曲线、柱状图+误差棒、散点图、置信阴影带 | `extract_chart_series` | `extract --type curve\|bar\|scatter\|ribbon` | 结构化 CSV/JSON + 含 `EXCL` 遮罩标记的 `*_verify.png` |
 | 任意像素点换算（箱线图/黑白重叠图） | `digitize_agent_points` | `extract --type points` | 保留 `group`/`stat` 标签的 CSV/JSON + 十字准星复核图 |
 | 森林图与不对称区间 | `digitize_agent_intervals` | `extract --type interval` | 自动识别同色实心标记和双端帽，也可手动指定中心和任一可见端点 |
+| 复查批次 | `verify_digitization_run` | `verify-run` | 文件变动、缺失项和输入核对结果 |
 | 多图批量提取 | `digitize_batch` | `batch` | 各图数据、参数、失败原因和离线复核页 |
 | V0.1 兼容基础工具与可选桌面界面 | `image_info`、`extract_graph_data`、`export_graph_data` | `run_gui.py`（需 `.[gui]`） | 保留旧版调用方式 |
 
@@ -109,6 +117,13 @@ graph-digitizer extract ./work/page_02_fig_01.png --type bar --config job.json \
 graph-digitizer batch panels.json --out-dir review
 ```
 
+上一次运行中断或部分设置更改后，按原始清单重跑，输出目录使用新名字。
+
+```bash
+graph-digitizer batch panels.json --out-dir review-next --reuse-from review
+graph-digitizer verify-run review-next --manifest panels.json
+```
+
 打开 `review/review.html`，逐图核对刻度、颜色、掩膜、数据点和端帽。`summary.json` 列出每张图的结果。每个子目录保留该图的 `result.json`，有读数时同时保存 `data.csv` 和 `verify.png`。批量命令退出码 1 表示存在未成功提取的图，2 表示命令或清单格式错误。单图命令请检查 JSON 的 `success` 和 `warnings`。
 
 ### 方式二：作为本地 MCP Server 接入 Codex / Antigravity / Cursor
@@ -119,7 +134,7 @@ MCP Server 使用 stdio 通信，无需监听网络端口：
 python -m graph_digitizer.mcp_server
 ```
 
-参考 [codex_config.example.toml](./codex_config.example.toml) 或 [mcp_config.example.json](./mcp_config.example.json) 填入本机虚拟环境 Python 与项目路径后，客户端将自动挂载全部 12 个工具。更多架构细节见 [docs/ARCHITECTURE_ZH.md](./docs/ARCHITECTURE_ZH.md)。
+参考 [codex_config.example.toml](./codex_config.example.toml) 或 [mcp_config.example.json](./mcp_config.example.json) 填入本机虚拟环境 Python 与项目路径后，客户端将自动挂载全部 13 个工具。更多架构细节见 [docs/ARCHITECTURE_ZH.md](./docs/ARCHITECTURE_ZH.md)。
 
 ### 方式三：可选 PySide6 桌面界面
 

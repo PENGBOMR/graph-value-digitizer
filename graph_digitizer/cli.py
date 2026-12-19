@@ -18,6 +18,7 @@ from typing import Any
 
 from . import __version__
 from .batch import run_batch
+from .receipts import load_json, verify_run
 from .jobs import CHART_TYPES, run_chart
 from .extractors import crop_region_zoom, prepare_calibration_view
 from .pdf_extract import crop_pdf_region, extract_pdf_vector_plot, inspect_pdf_figures
@@ -47,11 +48,15 @@ def _parse_int_list(raw: str | None) -> list[int] | None:
 
 def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdio()
-    parser = argparse.ArgumentParser(prog="graph-digitizer", description="Agent-vision PDF & chart data extractor.")
+    parser = argparse.ArgumentParser(
+        prog="graph-digitizer", description="Agent-vision PDF & chart data extractor."
+    )
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_ins = sub.add_parser("pdf-inspect", help="Scan PDF for figures, captions, vector plots, and native tables.")
+    p_ins = sub.add_parser(
+        "pdf-inspect", help="Scan PDF for figures, captions, vector plots, and native tables."
+    )
     p_ins.add_argument("pdf", type=Path)
     p_ins.add_argument("--out-dir", type=Path, required=True)
     p_ins.add_argument("--pages", type=str, default=None, help="Comma-separated 1-based page numbers")
@@ -64,7 +69,9 @@ def main(argv: list[str] | None = None) -> int:
     p_crop.add_argument("--page", type=int, required=True)
     p_crop.add_argument("--rect", type=str, required=True, help="x0,y0,x1,y1 (normalized 0..1 unless --pts)")
     p_crop.add_argument("--out", type=Path, required=True)
-    p_crop.add_argument("--pts", action="store_true", help="Treat rect as PDF points instead of normalized 0..1")
+    p_crop.add_argument(
+        "--pts", action="store_true", help="Treat rect as PDF points instead of normalized 0..1"
+    )
     p_crop.add_argument("--dpi", type=int, default=350)
     p_crop.add_argument("--no-calib", action="store_true")
     p_crop.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
@@ -73,15 +80,21 @@ def main(argv: list[str] | None = None) -> int:
     p_vec.add_argument("pdf", type=Path)
     p_vec.add_argument("--page", type=int, required=True)
     p_vec.add_argument("--rect", type=str, default=None, help="Optional normalized x0,y0,x1,y1")
-    p_vec.add_argument("--type", choices=["auto", *VECTOR_OPTIONS], default=None,
-                       help="Use auto for curves and bars, or request a specific geometry.")
-    p_vec.add_argument("--config",type=Path,help="Optional JSON for shared axes, masks and series.")
+    p_vec.add_argument(
+        "--type",
+        choices=["auto", *VECTOR_OPTIONS],
+        default=None,
+        help="Use auto for curves and bars, or request a specific geometry.",
+    )
+    p_vec.add_argument("--config", type=Path, help="Optional JSON for shared axes, masks and series.")
     p_vec.add_argument("--out-csv", type=Path, default=None)
     p_vec.add_argument("--verify", type=Path, default=None)
     p_vec.add_argument("--dpi", type=int, default=250)
     p_vec.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
-    p_cal = sub.add_parser("calib-view", help="Generate pixel-ruler + palette reference image for agent vision.")
+    p_cal = sub.add_parser(
+        "calib-view", help="Generate pixel-ruler + palette reference image for agent vision."
+    )
     p_cal.add_argument("image", type=Path)
     p_cal.add_argument("--out", type=Path, required=True)
     p_cal.add_argument("--grid-step", type=int, default=None)
@@ -96,10 +109,17 @@ def main(argv: list[str] | None = None) -> int:
     p_zoom.add_argument("--grid-step", type=int, default=10)
     p_zoom.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
-    p_ext = sub.add_parser("extract", help="Extract curves, bars, scatter, ribbons, intervals or points from a JSON job.")
+    p_ext = sub.add_parser(
+        "extract", help="Extract curves, bars, scatter, ribbons, intervals or points from a JSON job."
+    )
     p_ext.add_argument("image", type=Path)
     p_ext.add_argument("--type", choices=CHART_TYPES, required=True)
-    p_ext.add_argument("--config", type=Path, required=True, help="JSON file with calibration + series_list / pixel_points / pixel_intervals")
+    p_ext.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        help="JSON file with calibration + series_list / pixel_points / pixel_intervals",
+    )
     p_ext.add_argument("--out-csv", type=Path, default=None)
     p_ext.add_argument("--verify", type=Path, default=None)
     p_ext.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
@@ -108,6 +128,17 @@ def main(argv: list[str] | None = None) -> int:
     p_batch.add_argument("manifest", type=Path)
     p_batch.add_argument("--out-dir", type=Path, required=True)
     p_batch.add_argument("--json-out", type=Path, default=None)
+    p_batch.add_argument(
+        "--reuse-from", type=Path, help="Verify and reuse unchanged complete panels from a previous batch."
+    )
+    p_check = sub.add_parser("verify-run", help="Check a saved folder for missing or changed result files.")
+    p_check.add_argument("run", type=Path)
+    p_check.add_argument(
+        "--manifest", type=Path, help="Optionally check the original jobs and re-read source files."
+    )
+    p_check.add_argument("--json-out", type=Path, default=None)
+    for command in (p_ext, p_vec):
+        command.add_argument("--strict", action="store_true", help="Exit 1 when the result is incomplete.")
 
     args = parser.parse_args(argv)
     try:
@@ -140,8 +171,8 @@ def _execute(args: argparse.Namespace) -> int:
             make_calibration_view=not args.no_calib,
         )
     elif args.cmd == "pdf-vector":
-        cfg = json.loads(args.config.read_text(encoding="utf-8-sig")) if args.config else {}
-        if not isinstance(cfg,dict):
+        cfg = load_json(args.config) if args.config else {}
+        if not isinstance(cfg, dict):
             raise ValueError("PDF config must be an object")
         kind = cfg.pop("chart_type", args.type or "auto")
         if args.type and kind != args.type:
@@ -150,7 +181,8 @@ def _execute(args: argparse.Namespace) -> int:
             args.pdf,
             args.page,
             rect_norm=_parse_float_list(args.rect) if args.rect else None,
-            chart_type=kind, config=cfg,
+            chart_type=kind,
+            config=cfg,
             output_csv=args.out_csv,
             verify_image=args.verify,
             dpi=args.dpi,
@@ -171,7 +203,7 @@ def _execute(args: argparse.Namespace) -> int:
             grid_step=args.grid_step,
         )
     elif args.cmd == "extract":
-        cfg = json.loads(args.config.read_text(encoding="utf-8-sig"))
+        cfg = load_json(args.config)
         if not isinstance(cfg, dict):
             raise ValueError("Job config must be a JSON object")
         out_csv = args.out_csv or cfg.get("output_csv")
@@ -181,7 +213,19 @@ def _execute(args: argparse.Namespace) -> int:
     elif args.cmd == "batch":
         if args.json_out and args.json_out.resolve().is_relative_to(args.out_dir.resolve()):
             raise ValueError("Use the automatic summary.json in the batch folder or --json-out outside it")
-        result = run_batch(args.manifest, args.out_dir)
+        if (
+            args.json_out
+            and args.reuse_from
+            and args.json_out.resolve().is_relative_to(args.reuse_from.resolve())
+        ):
+            raise ValueError("Do not place reports inside the previous run")
+        _protect_inputs(args)
+        result = run_batch(args.manifest, args.out_dir, reuse_from=args.reuse_from)
+    elif args.cmd == "verify-run":
+        if args.json_out and args.json_out.resolve().is_relative_to(args.run.resolve()):
+            raise ValueError("Choose --json-out outside the saved run")
+        _protect_inputs(args)
+        result = verify_run(args.run, args.manifest)
     else:  # pragma: no cover
         raise ValueError(f"Unknown command {args.cmd}")
 
@@ -190,7 +234,20 @@ def _execute(args: argparse.Namespace) -> int:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json_text, encoding="utf-8")
     print(json_text)
-    return 1 if args.cmd == "batch" and not result["success"] else 0
+    strict = args.cmd in {"batch", "verify-run"} or getattr(args, "strict", False)
+    return 1 if strict and not result["success"] else 0
+
+
+def _protect_inputs(args: argparse.Namespace) -> None:
+    if not args.json_out or not args.manifest:
+        return
+    spec = load_json(args.manifest)
+    if not isinstance(spec, dict):
+        raise ValueError("Manifest must be a JSON object")
+    for job in spec.get("jobs", []):
+        if isinstance(job, dict) and job.get("source"):
+            if (args.manifest.resolve().parent / job["source"]).resolve() == args.json_out.resolve():
+                raise ValueError("A report cannot overwrite an input")
 
 
 def _distinct(inputs, outputs) -> None:

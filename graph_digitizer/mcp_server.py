@@ -26,6 +26,7 @@ from .core import (
 from .extractors import crop_region_zoom, prepare_calibration_view, render_verification_overlay
 from .jobs import run_chart
 from .batch import run_batch
+from .receipts import verify_run
 from .pdf_extract import crop_pdf_region, extract_pdf_vector_plot, inspect_pdf_figures
 
 try:
@@ -278,18 +279,24 @@ if FastMCP is not None:
         kind = chart_type.strip().lower()
         if kind not in {"bar", "curve", "ribbon", "scatter"}:
             raise ValueError("chart_type must be bar, curve, ribbon or scatter")
-        cfg = dict(calibration=calibration, series_list=series_list, roi=roi, color_space=color_space,
-                   exclude_boxes=exclude_boxes, metadata=metadata or {})
+        cfg = dict(
+            calibration=calibration,
+            series_list=series_list,
+            roi=roi,
+            color_space=color_space,
+            exclude_boxes=exclude_boxes,
+            metadata=metadata or {},
+        )
         if expected_count is not None:
             cfg["expected_count"] = expected_count
         if kind in {"curve", "ribbon"}:
-            cfg["track_continuity"]=track_continuity
+            cfg["track_continuity"] = track_continuity
             if x_values is None:
-                cfg["samples"]=samples
+                cfg["samples"] = samples
             else:
-                cfg["x_values"]=x_values
+                cfg["x_values"] = x_values
             if frame_inset is not None:
-                cfg["frame_inset"]=frame_inset
+                cfg["frame_inset"] = frame_inset
         elif x_values is not None or frame_inset is not None:
             raise ValueError("x_values and frame_inset require a curve or ribbon")
         if kind == "ribbon":
@@ -299,9 +306,15 @@ if FastMCP is not None:
             if error_bar_color is not None:
                 cfg["error_bar_color"] = error_bar_color
         if kind == "bar":
-            cfg.update(orientation=orientation, baseline_data=baseline_data, category_labels=category_labels,
-                       bar_mode=bar_mode, require_baseline_anchor=require_baseline_anchor,
-                       min_bar_width=min_bar_width, min_bar_height=min_bar_height)
+            cfg.update(
+                orientation=orientation,
+                baseline_data=baseline_data,
+                category_labels=category_labels,
+                bar_mode=bar_mode,
+                require_baseline_anchor=require_baseline_anchor,
+                min_bar_width=min_bar_width,
+                min_bar_height=min_bar_height,
+            )
         if kind == "scatter":
             cfg.update(min_area=min_area, max_area=max_area)
         return run_chart(image_path, kind, cfg, output_csv=output_csv, verify_image=verify_image)
@@ -324,8 +337,12 @@ if FastMCP is not None:
         annotated panels where native vision reads coordinates from ``chart_calibration_view`` /
         ``chart_zoom_region``.
         """
-        cfg = dict(calibration=calibration, pixel_points=pixel_points, exclude_boxes=exclude_boxes,
-                   metadata=metadata or {})
+        cfg = dict(
+            calibration=calibration,
+            pixel_points=pixel_points,
+            exclude_boxes=exclude_boxes,
+            metadata=metadata or {},
+        )
         if expected_count is not None:
             cfg["expected_count"] = expected_count
         return run_chart(image_path, "points", cfg, output_csv=output_csv, verify_image=verify_image)
@@ -348,8 +365,12 @@ if FastMCP is not None:
         and one or both of start_pixel, end_pixel along the value axis. Omitted bounds stay null.
         Alternatively supply interval_style with a color [R,G,B] to find same-color capped intervals.
         """
-        cfg = dict(calibration=calibration, orientation=orientation,
-                   exclude_boxes=exclude_boxes, metadata=metadata or {})
+        cfg = dict(
+            calibration=calibration,
+            orientation=orientation,
+            exclude_boxes=exclude_boxes,
+            metadata=metadata or {},
+        )
         if pixel_intervals is not None:
             cfg["pixel_intervals"] = pixel_intervals
         if interval_style is not None:
@@ -361,11 +382,16 @@ if FastMCP is not None:
         return run_chart(image_path, "interval", cfg, output_csv=output_csv, verify_image=verify_image)
 
     @mcp.tool()
-    def digitize_batch(manifest_path: str, output_dir: str) -> dict[str, Any]:
+    def digitize_batch(manifest_path: str, output_dir: str, reuse_from: str | None = None) -> dict[str, Any]:
         """Run a local JSON manifest in a new or empty folder. Inspect the offline review index
         and read each panel's warnings before using any results. Failures are isolated by panel.
         """
-        return run_batch(manifest_path, output_dir)
+        return run_batch(manifest_path, output_dir, reuse_from=reuse_from)
+
+    @mcp.tool()
+    def verify_digitization_run(directory: str, manifest_path: str | None = None) -> dict[str, Any]:
+        """Check archived files and completion. Pass an original manifest to check inputs as well."""
+        return verify_run(directory, manifest_path)
 
 
 def main() -> None:

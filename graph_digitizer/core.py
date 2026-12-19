@@ -310,15 +310,23 @@ def color_distance_map(
     if target.shape != (3,) or not np.isfinite(target).all() or (target < 0).any() or (target > 255).any():
         raise ValueError("color must contain three finite RGB values in [0, 255]")
     if color_space.lower() == "rgb":
-        return np.sqrt(np.sum((crop_rgb.astype(np.float32) - target) ** 2, axis=2))
+        # Keep scratch space proportional to a single channel and reuse it.
+        distance=np.zeros(crop_rgb.shape[:2],dtype=np.float32)
+        tmp=np.empty_like(distance)
+        for i in range(3):
+            np.subtract(crop_rgb[:,:,i],target[i],out=tmp,dtype=np.float32)
+            np.square(tmp,out=tmp)
+            np.add(distance,tmp,out=distance)
+        return np.sqrt(distance,out=distance)
     if color_space.lower() == "lab":
-        crop_lab = cv2.cvtColor(crop_rgb.astype(np.uint8), cv2.COLOR_RGB2Lab).astype(np.float32)
+        crop_lab = cv2.cvtColor(crop_rgb.astype(np.uint8,copy=False), cv2.COLOR_RGB2Lab).astype(np.float32)
         t_patch = np.clip(target, 0, 255).astype(np.uint8).reshape(1, 1, 3)
         t_lab = cv2.cvtColor(t_patch, cv2.COLOR_RGB2Lab).astype(np.float32).reshape(1, 1, 3)
         # Scale OpenCV Lab (L:0-255, a/b:0-255 centered at 128) to standard CIE Lab units
-        diff = crop_lab - t_lab
-        diff[:, :, 0] *= 100.0 / 255.0
-        return np.sqrt(np.sum(diff ** 2, axis=2))
+        crop_lab-=t_lab
+        crop_lab[:, :, 0] *= 100.0 / 255.0
+        np.square(crop_lab,out=crop_lab)
+        return np.sqrt(np.sum(crop_lab,axis=2))
     raise ValueError("color_space must be 'rgb' or 'lab'")
 
 
@@ -361,6 +369,21 @@ def detect_plot_box(image_rgb: np.ndarray) -> dict[str, Any]:
     # Filter out outer page frame borders within 2 px of image edges unless nothing else exists
     inner_h = [y for y in h_candidates if 2 < y < height - 3] or h_candidates
     inner_v = [x for x in v_candidates if 2 < x < width - 3] or v_candidates
+
+    # Journal frames run nearly the entire width and height. A faint or
+    # clipped fourth side may disappear at some render resolutions. Require
+    # three outer edges AND a supported inner frame before ignoring them.
+    outer_h={y for y in h_candidates if min(y,height-1-y)<.02*height and row_counts[y]>.93*width}
+    outer_v={x for x in v_candidates if min(x,width-1-x)<.02*width and col_counts[x]>.93*height}
+    sides=len({y<height/2 for y in outer_h})+len({x<width/2 for x in outer_v})
+    if sides>=3:
+        inset_h=[y for y in h_candidates if y not in outer_h]
+        inset_v=[x for x in v_candidates if x not in outer_v]
+        if (len(inset_h)>=2 and len(inset_v)>=2 and
+                inset_h[-1]-inset_h[0]>.4*height and inset_v[-1]-inset_v[0]>.4*width
+                and min(row_counts[inset_h[0]],row_counts[inset_h[-1]])>.45*width
+                and min(col_counts[inset_v[0]],col_counts[inset_v[-1]])>.45*height):
+            inner_h,inner_v=inset_h,inset_v
 
     if not inner_h or not inner_v:
         pad_x = max(1, int(round(width * 0.12)))
@@ -460,9 +483,12 @@ def detect_plot_palette(
 
     entries: list[dict[str, Any]] = []
     if chrom_px.shape[0] >= 10:
-        # Quantize to 16-level RGB bins to merge antialiasing, then compute exact median RGB per bin
-        quant = (chrom_px // 24) * 24 + 12
-        uniq, counts = np.unique(quant, axis=0, return_counts=True)
+        # Group nearby 24-unit colors without sorting millions of pixel triples.
+        codes=(chrom_px[:,0]//24)*121+(chrom_px[:,1]//24)*11+chrom_px[:,2]//24
+        bins=np.bincount(codes,minlength=11**3)
+        used=np.flatnonzero(bins)
+        counts=bins[used]
+        uniq=np.column_stack([used//121,(used//11)%11,used%11])*24+12
         order = np.argsort(-counts)
         merged: list[tuple[np.ndarray, int]] = []
         for idx in order:
@@ -524,6 +550,28 @@ def detect_plot_palette(
                     "kind": "dark_achromatic",
                 }
             )
+
+        # Distinct gray fills can carry the entire legend. Select only
+        # broad, flat interior regions rather than antialiasing or gridlines.
+        neutral = ((spread<30)&(brightness>=90)&(brightness<246)).reshape(crop.shape[:2])
+        interior=cv2.erode(neutral.astype(np.uint8),np.ones((5,5),np.uint8)).ravel()>0
+        if interior.any():
+            levels=np.rint(brightness[interior]).astype(np.int16)
+            colors=pixels[interior]
+            counts=np.bincount(levels,minlength=256)
+            minimum=max(24,int(total_px*.002))
+            for _ in range(max_colors-len(entries)):
+                i=int(counts.argmax())
+                if counts[i]<minimum:
+                    break
+                take=np.abs(levels-i)<=5
+                counts[max(0,i-10):i+11]=0
+                count=int(take.sum())
+                if count>total_px*.5:
+                    continue
+                rgb=np.median(colors[take],axis=0).round().astype(int).tolist()
+                entries.append({"rgb":rgb,"hex":"#%02x%02x%02x"%tuple(rgb),"pixel_count":count,
+                                "ratio":round(count/total_px,5),"kind":"gray_fill"})
 
     return entries[:max_colors]
 

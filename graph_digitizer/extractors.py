@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from .bar_edges import cap_position, outline_tip
 from .core import (
     AxisCalibration,
     _normalise_roi,
@@ -258,9 +259,11 @@ def _estimate_plot_background_rgb(crop_rgb: np.ndarray) -> np.ndarray:
     neutral = pixels[spread <= 24]
     if neutral.shape[0] < max(16, int(pixels.shape[0] * 0.05)):
         return np.array([255.0, 255.0, 255.0], dtype=np.float32)
-    quant = (neutral // 8) * 8
-    uniq, counts = np.unique(quant, axis=0, return_counts=True)
-    best_bin = uniq[int(np.argmax(counts))]
+    # The same 5-bit bins as the tuple sort, packed in lexical RGB order.
+    # Counting the 32^3 bins avoids sorting every pixel of a large scan.
+    codes = ((neutral[:,0]//8)*1024 + (neutral[:,1]//8)*32 + neutral[:,2]//8)
+    best=int(np.bincount(codes,minlength=32768).argmax())
+    best_bin=np.array([best//1024,(best//32)%32,best%32],dtype=np.int16)*8
     near = neutral[np.all(np.abs(neutral - best_bin) <= 8, axis=1)]
     rep = np.median(near, axis=0) if near.size else best_bin
     return rep.astype(np.float32)
@@ -519,12 +522,9 @@ def extract_curve_band(
         band_u8 = band_mask.astype(np.uint8) * 255
         n_lbl, lbl_img, stats, _ = cv2.connectedComponentsWithStats(band_u8, connectivity=8)
         min_comp_area = max(6, int(min_band_height) * 2)
-        clean_band = np.zeros_like(band_mask)
-        for lbl in range(1, n_lbl):
-            area = int(stats[lbl, cv2.CC_STAT_AREA])
-            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
-            if area >= min_comp_area or bw >= 4:
-                clean_band |= lbl_img == lbl
+        keep = (stats[:,cv2.CC_STAT_AREA] >= min_comp_area) | (stats[:,cv2.CC_STAT_WIDTH]>=4)
+        keep[0]=False
+        clean_band=keep[lbl_img]
 
         line_color = spec.get("line_color")
         line_mask: np.ndarray | None = None
@@ -721,7 +721,8 @@ def _detect_vertical_error_bar(
         top_hit = None
     if bot_hit is not None and abs(bot_hit - anchor_y) < 3:
         bot_hit = None
-    return (float(top_hit) if top_hit is not None else None, float(bot_hit) if bot_hit is not None else None)
+    return tuple(cap_position(image_rgb,cx,hit,anchor_y,error_bar_color,tolerance,excluded_mask)
+                 for hit in (top_hit,bot_hit))
 
 
 def _detect_horizontal_error_bar(
@@ -789,7 +790,8 @@ def _fill_small_holes(mask_u8: np.ndarray, max_hole_area: int, max_hole_dim: int
         if hx == 0 or hy == 0 or hx + hw >= w or hy + hh >= h:
             continue
         if area <= max_hole_area and hw <= max_hole_dim and hh <= max_hole_dim:
-            out[labels == lbl] = 255
+            patch=out[hy:hy+hh,hx:hx+hw]
+            patch[labels[hy:hy+hh,hx:hx+hw] == lbl] = 255
     return out
 
 
@@ -1034,6 +1036,9 @@ def extract_bar_chart(
             raise ValueError(f"Unsupported bar_mode for series '{name}': {series_mode}")
         series_anchor = bool(spec.get("require_baseline_anchor", require_baseline_anchor))
 
+        edge_mode=spec.get("edge_mode","auto")
+        if edge_mode not in ("auto","fill"):
+            raise ValueError("edge_mode must be auto or fill")
         use_outlined = series_mode == "outlined" or (
             series_mode == "auto" and (color is None or _is_near_background(color, bg_rgb))
         )
@@ -1165,6 +1170,21 @@ def extract_bar_chart(
             cy = (ay0 + ay1) / 2.0
             if _touches_exclusion(excluded_full, ax0, ay0, ax1, ay1):
                 continue
+            ink_radius = 0.0
+            if use_outlined:
+                # tip_px is the center of the measured border, ax/ay its outer edge.
+                ends = (ax0,ax1) if orientation=="horizontal" else (ay0,ay1)
+                ink_radius=min(abs(tip_px-v) for v in ends)+1
+            elif edge_mode=="auto":
+                rim=outline_tip(image_rgb,(ax0,ay0,ax1,ay1),tip_px,
+                                orientation=="horizontal",excluded_full)
+                if rim is not None:
+                    tip_px,outline_width=rim
+                    ink_radius=outline_width/2+1
+
+            def beyond_ink(first,second):
+                return tuple(v if v is not None and abs(v-tip_px)>ink_radius else None
+                             for v in (first,second))
 
             if orientation == "vertical":
                 x_val, y_val = calibration.pixel_to_data(cx, tip_px)
@@ -1192,7 +1212,7 @@ def extract_bar_chart(
                         trace_up=trace_up,
                         trace_down=trace_down,
                     )
-                    _record_error_endpoints(record, calibration, cx, (etop, ebot))
+                    _record_error_endpoints(record, calibration, cx, beyond_ink(etop,ebot))
                 bars.append(record)
             else:
                 x_val, y_val = calibration.pixel_to_data(tip_px, cy)
@@ -1220,7 +1240,7 @@ def extract_bar_chart(
                         trace_left=trace_left,
                         trace_right=trace_right,
                     )
-                    _record_error_endpoints(record, calibration, cy, (eleft, eright), horizontal=True)
+                    _record_error_endpoints(record, calibration, cy, beyond_ink(eleft,eright), horizontal=True)
                 bars.append(record)
 
     bars.sort(key=lambda b: b["center_pixel"])

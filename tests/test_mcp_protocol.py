@@ -37,3 +37,4 @@ def test_mcp_stdio_protocol() -> None:
     assert expected_v1.issubset(set(names))
     assert expected_v2.issubset(set(names))
     assert {"digitize_agent_intervals", "digitize_batch"}.issubset(names)
+    assert "verify_digitization_run" in names
