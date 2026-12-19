@@ -602,6 +602,7 @@ def extract_curve_pixels(
     for x_index in range(mask.shape[1]):
         ys = np.flatnonzero(mask[:, x_index])
         if ys.size < min_matches_per_column:
+            prev_y = None
             continue
         if not track_continuity or prev_y is None:
             # Group vertical runs and pick the tightest/largest cluster if spread is wide
@@ -627,13 +628,44 @@ def extract_curve_pixels(
     return np.asarray(points, dtype=np.float64)
 
 
-def _interpolate_missing(points: np.ndarray, x_values: np.ndarray) -> np.ndarray:
-    if points.shape[0] < 2:
-        return points
-    known_x, known_y = points[:, 0], points[:, 1]
-    valid = (x_values >= known_x[0]) & (x_values <= known_x[-1])
-    y_values = np.interp(x_values[valid], known_x, known_y)
-    return np.column_stack((x_values[valid], y_values))
+def _sample_segments(
+    pixel_rows: Sequence[tuple[float, ...]],
+    samples: int | None,
+    max_gap: int,
+    excluded: np.ndarray | None,
+) -> list[np.ndarray]:
+    """Sample a common X grid only inside supported runs, in original image coordinates.
+
+    Rows contain X followed by one or more Y coordinates. Missing columns split
+    a run unless the caller explicitly allows short gaps. Never interpolate
+    over an exclusion rectangle intersecting the trace or ribbon.
+    """
+    if samples is not None and samples < 2:
+        raise ValueError("samples must be at least 2")
+    if not len(pixel_rows):
+        return []
+    rows = np.asarray(pixel_rows, dtype=np.float64)
+    gaps = np.diff(rows[:, 0]) - 1
+    breaks = gaps > max_gap
+    if excluded is not None and max_gap:
+        for i in np.flatnonzero((gaps > 0) & ~breaks):
+            x0, x1 = int(rows[i, 0]), int(rows[i + 1, 0])
+            ys = rows[i : i + 2, 1:]
+            breaks[i] = excluded[math.floor(ys.min()) : math.ceil(ys.max()) + 1, x0 + 1 : x1].any()
+
+    segments = np.split(rows, np.flatnonzero(breaks) + 1)
+    if samples is None or len(rows) < 2:
+        return segments
+    grid = np.linspace(rows[0, 0], rows[-1, 0], int(samples))
+    sampled = []
+    for segment in segments:
+        start = grid.searchsorted(segment[0, 0])
+        end = grid.searchsorted(segment[-1, 0], side="right")
+        xs = grid[start:end]
+        if xs.size:
+            ys = [np.interp(xs, segment[:, 0], col) for col in segment[:, 1:].T]
+            sampled.append(np.column_stack([xs, *ys]))
+    return sampled
 
 
 def extract_curve_points(
@@ -645,8 +677,18 @@ def extract_curve_points(
     samples: int | None = 200,
     color_space: str = "rgb",
     track_continuity: bool = False,
+    *,
+    max_gap: int = 0,
 ) -> list[dict[str, float]]:
-    """Extract curve pixels, optionally resample, and return X/Y data rows."""
+    """Return X/Y rows, adding a segment ID for disconnected runs.
+
+    The common sampling grid skips missing pixels. Only a positive max_gap
+    explicitly authorizes interpolation through that many missing columns.
+    """
+    if type(max_gap) is not int or max_gap < 0:
+        raise ValueError("max_gap must be a nonnegative integer")
+    if samples is not None and (type(samples) is not int or samples < 2):
+        raise ValueError("samples must be null or an integer >= 2")
     pixels = extract_curve_pixels(
         image_rgb,
         color=color,
@@ -655,26 +697,28 @@ def extract_curve_points(
         color_space=color_space,
         track_continuity=track_continuity,
     )
-    if pixels.size == 0:
-        return []
-    pixels = pixels[np.argsort(pixels[:, 0])]
-    if samples is not None:
-        if samples < 2:
-            raise ValueError("samples must be at least 2")
-        x_values = np.linspace(pixels[0, 0], pixels[-1, 0], int(samples))
-        pixels = _interpolate_missing(pixels, x_values)
-    x_data, y_data = calibration.pixel_to_data(pixels[:, 0], pixels[:, 1])
-    return [{"x": float(x), "y": float(y)} for x, y in zip(x_data, y_data)]
+    segments = _sample_segments(pixels, samples, max_gap, None)
+    points = []
+    for index, segment in enumerate(segments, 1):
+        xs, ys = calibration.pixel_to_data(segment[:, 0], segment[:, 1])
+        for x, y in zip(xs, ys):
+            if not (math.isfinite(x) and math.isfinite(y)):
+                raise ValueError("Curve values outside the finite numeric range")
+            item = {"x": float(x), "y": float(y)}
+            if len(segments) > 1:
+                item["segment_id"] = index
+            points.append(item)
+    return points
 
 
 def write_points_csv(points: Iterable[dict[str, float]], output_path: str | Path) -> Path:
-    path = Path(output_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=["x", "y"])
-        writer.writeheader()
-        writer.writerows(points)
-    return path
+    rows = list(points)
+    if any(row.keys() - {"x", "y", "segment_id"} for row in rows):
+        raise ValueError("Use write_records_csv for additional columns")
+    names = ["x", "y"]
+    if any("segment_id" in row for row in rows):
+        names.append("segment_id")
+    return write_records_csv(rows, output_path, fieldnames=names)
 
 
 def write_records_csv(

@@ -70,6 +70,7 @@ if FastMCP is not None:
         roi: list[float] | None = None,
         output_csv: str | None = None,
         verify_image: str | None = None,
+        max_gap: int = 0,
     ) -> dict[str, Any]:
         """Extract a single colored curve from a calibrated 2-D graph (V0.1 compatible).
 
@@ -77,7 +78,13 @@ if FastMCP is not None:
         x_pixel_max, y_pixel_top, y_pixel_bottom, x_data_min, x_data_max,
         y_data_min, y_data_max) or 2-tick-per-axis pairs (``x_ticks``, ``y_ticks``),
         with optional linear/log ``x_scale`` and ``y_scale``.
+        Missing columns split the output into segments unless max_gap is set explicitly.
         """
+        paths = [Path(p).resolve() for p in (image_path, output_csv, verify_image) if p]
+        if len(set(paths)) != len(paths) or any(
+            a.exists() and b.exists() and a.samefile(b) for i, a in enumerate(paths) for b in paths[i + 1:]
+        ):
+            raise ValueError("Source, CSV and verification image must be distinct files")
         image = load_image_rgb(image_path)
         axis = AxisCalibration.from_dict(calibration)
         points = extract_curve_points(
@@ -87,8 +94,21 @@ if FastMCP is not None:
             tolerance=tolerance,
             roi=roi,
             samples=samples,
+            max_gap=max_gap,
         )
+        count = len({row.get("segment_id", 1) for row in points})
+        warnings = []
+        if not points:
+            warnings.append("No matching curve. Check color, ROI and calibration.")
+        if count > 1:
+            warnings.append(f"Found {count} separate curve segments. Do not join them across gaps.")
+        if max_gap:
+            warnings.append(f"Interpolation enabled across up to {max_gap} missing columns.")
         result: dict[str, Any] = {
+            "success": bool(points),
+            "warnings": warnings,
+            "review_required": True,
+            "segment_count": count,
             "image_path": str(Path(image_path).resolve()),
             "calibration": axis.to_dict(),
             "color_rgb": color or list(estimate_curve_color(image)),

@@ -24,6 +24,7 @@ from .bar_edges import cap_position, outline_tip
 from .core import (
     AxisCalibration,
     _normalise_roi,
+    _sample_segments,
     color_distance_map,
     detect_plot_box,
     detect_plot_palette,
@@ -334,46 +335,6 @@ def _max_gap(spec: dict[str, Any], key: str = "max_gap", default: int = 0) -> in
     if isinstance(gap, bool) or not isinstance(gap, int) or gap < 0:
         raise ValueError(f"{key} must be a non-negative integer number of missing pixels")
     return gap
-
-
-def _sample_segments(
-    pixel_rows: Sequence[tuple[float, ...]],
-    samples: int | None,
-    max_gap: int,
-    excluded: np.ndarray | None,
-) -> list[np.ndarray]:
-    """Sample a common X grid only inside supported runs, in original image coordinates.
-
-    Rows contain X followed by one or more Y coordinates. Missing columns split
-    a run unless the caller explicitly allows short gaps. Never interpolate
-    over an exclusion rectangle intersecting the trace or ribbon.
-    """
-    if samples is not None and samples < 2:
-        raise ValueError("samples must be at least 2")
-    if not pixel_rows:
-        return []
-    rows = np.asarray(pixel_rows, dtype=np.float64)
-    gaps = np.diff(rows[:, 0]) - 1
-    breaks = gaps > max_gap
-    if excluded is not None and max_gap:
-        for i in np.flatnonzero((gaps > 0) & ~breaks):
-            x0, x1 = int(rows[i, 0]), int(rows[i + 1, 0])
-            ys = rows[i : i + 2, 1:]
-            breaks[i] = excluded[math.floor(ys.min()) : math.ceil(ys.max()) + 1, x0 + 1 : x1].any()
-
-    segments = np.split(rows, np.flatnonzero(breaks) + 1)
-    if samples is None or len(rows) < 2:
-        return segments
-    grid = np.linspace(rows[0, 0], rows[-1, 0], int(samples))
-    sampled = []
-    for segment in segments:
-        start = grid.searchsorted(segment[0, 0])
-        end = grid.searchsorted(segment[-1, 0], side="right")
-        xs = grid[start:end]
-        if xs.size:
-            ys = [np.interp(xs, segment[:, 0], col) for col in segment[:, 1:].T]
-            sampled.append(np.column_stack([xs, *ys]))
-    return sampled
 
 
 def _trace_curve(

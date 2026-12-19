@@ -28,7 +28,7 @@
 - `graph_digitizer/batch.py` 按清单逐图提取，生成本地复核页并保留失败记录。
 - `graph_digitizer/cli.py`：命令行入口（`graph-digitizer` / `python -m graph_digitizer.cli`），内置 Windows UTF-8 控制台安全配置、BOM 兼容 JSON 读取与全子命令 `--json-out` 输出。
 - `graph_digitizer/mcp_server.py`：stdio 本地 MCP Server，提供 15 个工具并保留 V0.1/V0.2 接口。
-- `graph_digitizer/gui.py`：可选的 PySide6 桌面交互界面，采用延迟导入保护；未安装 `.[gui]` 时仅在启动 GUI 或访问 Qt 类时抛出清晰 `ImportError`，不影响核心包、CLI 和 MCP Server 导入运行。
+- `graph_digitizer/gui.py`：可选的 PySide6 单曲线界面。画布、复核图和数据表保留相同的分段。换图或改变参数时清除旧读数。按需加载 PySide6；未安装 `.[gui]` 时仅在启动 GUI 或访问 Qt 类时抛出清晰 `ImportError`，不影响核心包、CLI 和 MCP Server 导入运行。
 - `SKILL.md`：面向多模态 Agent 的 任务入口，`references/` 存放配置和批量提取说明。
 - `tests/`：纯合成数据回归测试套件与标准库仓库体检脚本 `tests/check_repo_hygiene.py`。
 
@@ -49,7 +49,7 @@
 | 核对已提取的读数 | `compare_digitized_readings` | `compare` | [参考表、单位和容差](../references/reference-checks.md) |
 | 批次检查 | `verify_digitization_run` | `verify-run` | 文件完整性与输入比对 |
 | 多图提取 | `digitize_batch` | `batch` | [批量清单](../references/batch.md) |
-| V0.1 兼容 | `image_info` / `extract_graph_data` / `export_graph_data` | — | 保持 V0.1 参数和返回结构向后兼容 |
+| V0.1 兼容 | `image_info` / `extract_graph_data` / `export_graph_data` | — | 保留原有参数，单曲线默认保留缺口，多段时增加段号 |
 
 ## 4. 安装与可选依赖
 
