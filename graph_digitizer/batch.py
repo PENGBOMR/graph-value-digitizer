@@ -47,10 +47,11 @@ def _panel(job: dict, source: Path, folder: Path) -> dict:
     elif kind == "pdf-vector" or {"page", "rect", "dpi"} & job.keys():
         raise ValueError("pdf-vector, page, rect and dpi require a PDF source")
     if kind == "pdf-vector":
-        if config:
-            raise ValueError("pdf-vector uses embedded axes. Omit config or select a raster chart type.")
-        result = extract_pdf_vector_plot(source, page, rect_norm=rect, dpi=dpi, **out)
-        result["record_count"] = result.get("bar_count", 0) + result.get("curve_point_count", 0)
+        options = dict(config)
+        mode = options.pop("chart_type","auto")
+        result = extract_pdf_vector_plot(source, page, rect_norm=rect, dpi=dpi, chart_type=mode,
+                                         config=options, original_image=folder/"panel.png", **out)
+        result.setdefault("record_count",0)
         result.setdefault("warnings", result.get("axis_diagnostics", {}).get("warnings", []))
     else:
         result = run_chart(image, kind, config, **out)

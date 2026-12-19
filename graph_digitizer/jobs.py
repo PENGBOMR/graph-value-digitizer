@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .core import AxisCalibration, calibrate_axes, load_image_rgb, write_records_csv
+from .core import AxisCalibration, calibrate_axes, load_image_rgb, validate_calibration_options, write_records_csv
 from .extractors import (
     digitize_pixel_points, extract_bar_chart, extract_curve_band, extract_multi_curves,
     extract_scatter_points, render_verification_overlay,
@@ -44,16 +44,7 @@ def _validate_options(cfg: dict, kind: str) -> list[str]:
         raise ValueError("Job requires a calibration object")
     if not isinstance(cfg.get("metadata", {}), dict):
         raise ValueError("metadata must be an object")
-    cal = cfg["calibration"]
-    if not isinstance(cal, dict):
-        raise ValueError("calibration must be an object")
-    allowed_cal = {"x_scale", "y_scale", "x_check_ticks", "y_check_ticks", "max_residual_px"}
-    if {"x_ticks", "y_ticks"} & cal.keys():
-        allowed_cal.update(("x_ticks", "y_ticks"))
-    else:
-        allowed_cal.update(AxisCalibration.__dataclass_fields__)
-    if extra := cal.keys() - allowed_cal:
-        raise ValueError(f"Unknown or conflicting calibration options: {', '.join(sorted(extra))}")
+    validate_calibration_options(cfg["calibration"])
     if kind in _AUTO:
         allowed = _OPTIONS[kind] | {"roi", "series_list", "color_space"}
         inputs = "series_list"

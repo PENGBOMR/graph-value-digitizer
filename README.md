@@ -1,10 +1,14 @@
-# Graph Value Digitizer 0.4
+# Graph Value Digitizer 0.5
 
 从论文 PDF 和二维图表提取数据，导出 CSV、JSON 和叠加在原图上的复核标记。支持中文、英文图注与表格、曲线、阴影带、散点、横竖柱图、误差棒、箱线图和森林图。
 
 *Digitize scientific plots and PDF tables locally with calibrated coordinates, reproducible batch jobs and visual checks.*
 
-## 这一版改了什么
+## 0.5 的新功能
+
+用 `pdf-vector --type scatter` 单独读取 PDF 的圆形、方形、三角形和菱形标记。拟合线与连接线不会混进点表。支持横纵两向误差线、按形状和颜色分组、排除图例和重复位置提示。共享坐标轴的子图可以按刻度校准后继续读原始矢量图形。详见[配置示例](references/vector-jobs.md)。
+
+## 0.4 的改进
 
 - **坐标轴**。每条轴可以用两个以上的刻度拟合，另留刻度独立核对。输出逐刻度的像素偏差，默认最大允许偏差为 2 像素。PDF 矢量图会检查常见的科学计数倍率、偏移量及两侧坐标轴。遇到冲突的双轴就停止自动换算。
 - **缺失读数**。曲线和阴影带默认保留断点，排除区内不补点。反向轴的误差上下限按数值排序。单侧区间只记录可见端。点读和区间模式还给出读数移动 1 像素的数值范围，方便判断应保留几位小数。
@@ -19,6 +23,7 @@
 |---|---|---|---|
 | 整篇论文 PDF 扫描中英文图表与三线表 | `pdf_inspect_figures` | `pdf-inspect` | 高清图裁切 PNG、整页预览、中英文图注清单、表格 CSV |
 | 多面板子图（Panel a/b/c）超清裁切 | `pdf_crop_panel` | `pdf-crop` | 350 DPI 子图 PNG + 自动附带标定网格图 `*_calib.png` |
+| 矢量散点与横纵误差线 | `pdf_extract_vector_plot` | `pdf-vector --type scatter` | 标记中心、端点、形状和图上位置 |
 | 现代矢量 PDF 曲线 / 柱状图+误差棒直提 | `pdf_extract_vector_plot` | `pdf-vector` | CSV（混合面板含 `element_type`）+ 线性/对数拟合 $R^2$ + `*_verify.png` |
 | 光栅图生成标定标尺与色板图 | `chart_calibration_view` | `calib-view` | 带像素坐标网格、自动轴框与 RGB 色板的参考图 |
 | 局部 4× 像素放大镜 | `chart_zoom_region` | `zoom` | 带原图绝对像素坐标的 4× 细网格放大图 |

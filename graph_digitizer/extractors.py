@@ -28,7 +28,6 @@ from .core import (
     detect_plot_palette,
     estimate_curve_color,
     load_image_rgb,
-    save_image_rgb,
 )
 
 
@@ -1559,6 +1558,12 @@ def render_verification_overlay(
                 draw.line([(px - 4, pt["err_top_pixel"]), (px + 4, pt["err_top_pixel"])], fill=(255, 40, 0), width=2)
             if "err_bottom_pixel" in pt:
                 draw.line([(px - 4, pt["err_bottom_pixel"]), (px + 4, pt["err_bottom_pixel"])], fill=(255, 40, 0), width=2)
+
+            for side in ("left","right"):
+                key = f"err_{side}_pixel"
+                if key in pt:
+                    end = float(pt[key])
+                    draw.line([(end,py-4),(end,py+4)],fill=(255,40,0),width=2)
 
     if intervals:
         from .intervals import draw_intervals

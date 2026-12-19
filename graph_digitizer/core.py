@@ -195,6 +195,19 @@ def _fit_ticks(
     return (float(pixels[0]), float(ends[0])), (float(pixels[-1]), float(ends[1]))
 
 
+def validate_calibration_options(cal: dict) -> None:
+    """Reject typos or conflicting representations in extraction job files."""
+    if not isinstance(cal, dict):
+        raise ValueError("calibration must be an object")
+    allowed_cal = {"x_scale", "y_scale", "x_check_ticks", "y_check_ticks", "max_residual_px"}
+    if {"x_ticks", "y_ticks"} & cal.keys():
+        allowed_cal.update(("x_ticks", "y_ticks"))
+    else:
+        allowed_cal.update(AxisCalibration.__dataclass_fields__)
+    if extra := cal.keys() - allowed_cal:
+        raise ValueError(f"Unknown or conflicting calibration options: {', '.join(sorted(extra))}")
+
+
 def calibrate_axes(values: dict[str, Any]) -> tuple[AxisCalibration, dict[str, Any]]:
     """Fit marked ticks and test independent check ticks in original pixels."""
     if not isinstance(values, dict):

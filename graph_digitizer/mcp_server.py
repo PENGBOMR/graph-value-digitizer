@@ -23,7 +23,7 @@ from .core import (
     write_points_json,
     write_records_csv,
 )
-from .extractors import crop_region_zoom, prepare_calibration_view
+from .extractors import crop_region_zoom, prepare_calibration_view, render_verification_overlay
 from .jobs import run_chart
 from .batch import run_batch
 from .pdf_extract import crop_pdf_region, extract_pdf_vector_plot, inspect_pdf_figures
@@ -180,8 +180,11 @@ if FastMCP is not None:
         output_csv: str | None = None,
         verify_image: str | None = None,
         dpi: int = 250,
+        chart_type: str = "auto",
+        config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Extract curve or bar+error-bar data directly from PDF vector paths and tick text.
+        """Use auto for curves and bars, scatter for vector markers and optional error lines.
+        Supply config with calibration, image_size and roi in crop pixels for shared axes.
 
         Validates linear tick calibration with R^2 >= 0.995. Returns ``success=False`` cleanly
         on scanned/raster plots so the agent can switch to visual calibration without guessing.
@@ -190,6 +193,8 @@ if FastMCP is not None:
             pdf_path=pdf_path,
             page_number=page_number,
             rect_norm=rect_norm,
+            chart_type=chart_type,
+            config=config,
             output_csv=output_csv,
             verify_image=verify_image,
             dpi=dpi,

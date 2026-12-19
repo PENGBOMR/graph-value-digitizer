@@ -20,6 +20,9 @@ import pymupdf
 
 from .core import AxisCalibration, write_records_csv
 from .extractors import _record_error_endpoints, prepare_calibration_view, render_verification_overlay
+from .vector_features import OPTIONS, read_features
+from .vector_markers import has_marker_series
+from .vector_geometry import Panel, rgb255 as _rgb_tuple_255
 
 try:
     import pdfplumber
@@ -774,24 +777,6 @@ def _resolve_axis(
     return fit, info, None
 
 
-def _rgb_tuple_255(color_float: Sequence[float] | None) -> tuple[int, int, int] | None:
-    if not color_float:
-        return None
-    n = len(color_float)
-    if n == 1:
-        g = int(round(max(0.0, min(1.0, float(color_float[0]))) * 255))
-        return (g, g, g)
-    if n == 4:
-        c, m, y, k = [max(0.0, min(1.0, float(v))) for v in color_float[:4]]
-        r = int(round((1.0 - c) * (1.0 - k) * 255))
-        g = int(round((1.0 - m) * (1.0 - k) * 255))
-        b = int(round((1.0 - y) * (1.0 - k) * 255))
-        return (r, g, b)
-    if n < 3:
-        return None
-    return tuple(int(round(max(0.0, min(1.0, float(c))) * 255)) for c in color_float[:3])
-
-
 def _is_neutral_or_white(rgb: tuple[int, int, int] | None) -> bool:
     if rgb is None:
         return True
@@ -1239,8 +1224,12 @@ def extract_pdf_vector_plot(
     output_csv: str | Path | None = None,
     verify_image: str | Path | None = None,
     dpi: int = 250,
+    *,
+    chart_type: str = "auto",
+    config: dict[str, Any] | None = None,
+    original_image: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Estimate curve and bar+error-bar data directly from a vector PDF plot.
+    """Read curves and bars or explicitly request an individual kind of vector geometry.
 
     Uses PDF vector geometry + embedded tick-label text to calibrate linear or log10 axes
     automatically (requires tick regression R^2 >= 0.995) and reads vector vertices
@@ -1249,6 +1238,19 @@ def extract_pdf_vector_plot(
     Returns success=False for unresolved axes, incompatible scales or raster/scanned PDFs.
     Inspect axis_diagnostics and the source figure before reporting the numbers.
     """
+    cfg = {} if config is None else config
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("metadata",{}),dict):
+        raise ValueError("PDF config and metadata must be objects")
+    if chart_type not in ("auto", *OPTIONS):
+        raise ValueError(f"Unknown PDF geometry {chart_type!r}")
+    if chart_type == "auto" and cfg.keys() - {"expected_count","metadata"}:
+        raise ValueError("Choose an explicit PDF type to use feature options")
+    expected = cfg.get("expected_count")
+    if expected is not None and (type(expected) is not int or expected<1):
+        raise ValueError("expected_count must be a positive integer")
+    paths = [Path(p).resolve() for p in (pdf_path,output_csv,verify_image,original_image) if p]
+    if len(set(paths)) != len(paths):
+        raise ValueError("PDF input and output paths must be distinct")
     src = Path(pdf_path)
     if not src.is_file():
         raise FileNotFoundError(f"PDF not found: {src}")
@@ -1258,12 +1260,11 @@ def extract_pdf_vector_plot(
         if not (1 <= int(page_number) <= len(doc)):
             raise ValueError(f"page_number {page_number} out of range 1..{len(doc)}")
         page = doc[int(page_number) - 1]
-        pw, ph = float(page.rect.width), float(page.rect.height)
-        if rect_norm is not None:
-            rx0, ry0, rx1, ry1 = [float(v) for v in rect_norm]
-            region = pymupdf.Rect(rx0 * pw, ry0 * ph, rx1 * pw, ry1 * ph)
-        else:
-            region = pymupdf.Rect(0.0, 0.0, pw, ph)
+        if page.rotation:
+            return {"success":False, "is_vector":False,
+                    "reason":"Rotated PDF page. Crop and calibrate the displayed image to avoid rotated coordinates."}
+        panel = Panel.from_page(page,rect_norm,dpi)
+        region = panel.clip
 
         def _rect_overlaps(r: pymupdf.Rect, box: pymupdf.Rect) -> bool:
             return not (r.x1 < box.x0 or r.x0 > box.x1 or r.y1 < box.y0 or r.y0 > box.y1)
@@ -1273,6 +1274,8 @@ def extract_pdf_vector_plot(
             for d in page.get_drawings()
             if d.get("rect") is not None and _rect_overlaps(d["rect"], region)
         ]
+        if chart_type != "auto" and "calibration" in cfg:
+            return read_features(page,panel,drawings,chart_type,cfg,output_csv,verify_image,original_image)
         if len(drawings) < 2:
             return {
                 "success": False,
@@ -1583,6 +1586,14 @@ def extract_pdf_vector_plot(
             x_scale=x_scale,
             y_scale=y_scale,
         )
+
+        if chart_type != "auto":
+            return read_features(page,panel,drawings,chart_type,cfg,output_csv,verify_image,
+                                 original_image,pts_calib,diagnostics)
+
+        if x_is_numeric and y_is_numeric and has_marker_series(drawings, tuple(pts_calib.plot_box())):
+            warnings.append("Repeated marker shapes detected. Run pdf-vector --type scatter to read "
+                            "their centers separately. Curve vertices may belong to a fit.")
 
         # 3. Collect vector bars (colored/grayscale/black/white/outlined, vertical or horizontal),
         #    error bars (single, compound T-cap, batched, colored), and curves (straight/Bezier, colored/monochrome)
@@ -2201,7 +2212,11 @@ def extract_pdf_vector_plot(
             return {
                 "success": False,
                 "is_vector": True,
-                "reason": "Axes were calibrated from vector ticks, but no vector curves or bars matched; use raster extract_chart_series.",
+                "reason": "Calibrated axes but found no vector bars or curves. Try pdf-vector --type scatter "
+                          "for point markers, or calibrate the image.",
+                "warnings":warnings,
+                "calibration":panel.convert_axis(pts_calib,to_pixels=True).to_dict(),
+                "image_size":panel.size,
                 "axis_diagnostics": diagnostics,
                 "y_fit_r2": round(y_r2, 6) if y_r2 is not None else None,
                 "x_fit_r2": round(x_r2, 6) if x_r2 is not None else None,
@@ -2211,25 +2226,12 @@ def extract_pdf_vector_plot(
 
         # Optional visual verification overlay rendered on the exact cropped PDF region
         verify_path_str: str | None = None
-        if verify_image is not None:
-            scale = int(dpi) / 72.0
-            pix = page.get_pixmap(clip=region, dpi=int(dpi), colorspace=pymupdf.csRGB, alpha=False)
-            # Render directly in memory. A sibling named *_raw.png may be the user's original.
-            img_rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
-            # PyMuPDF rounds the clip outward to integer pixels.
-            region = pymupdf.Rect(pix.x / scale, pix.y / scale, region.x1, region.y1)
-            px_calib = AxisCalibration(
-                x_pixel_min=(ax_left - region.x0) * scale,
-                x_pixel_max=(ax_right - region.x0) * scale,
-                y_pixel_top=(ax_top - region.y0) * scale,
-                y_pixel_bottom=(ax_bottom - region.y0) * scale,
-                x_data_min=x_data_min,
-                x_data_max=x_data_max,
-                y_data_min=y_data_min,
-                y_data_max=y_data_max,
-                x_scale=x_scale,
-                y_scale=y_scale,
-            )
+        px_calib = panel.convert_axis(pts_calib, to_pixels=True)
+        if verify_image or original_image:
+            img_rgb = panel.image(page, original_image)
+        if verify_image:
+            scale = panel.scale
+            region = pymupdf.Rect(*panel.to_page(0,0),panel.clip.x1,panel.clip.y1)
             bars_for_overlay: list[dict[str, Any]] = []
             for b in vec_bars:
                 box_px = [
@@ -2320,9 +2322,23 @@ def extract_pdf_vector_plot(
                     export_rows.append(row)
                 out_csv_str = str(write_records_csv(export_rows, output_csv, fieldnames=fieldnames).resolve())
 
+        n_records = len(vec_bars) + len(vec_curves)
+        if expected is not None and expected != n_records:
+            warnings.append(f"Expected {expected} rows, recovered {n_records}.")
         return {
-            "success": True,
+            "success": expected in (None, n_records),
             "is_vector": True,
+            "record_count": n_records,
+            "chart_type": chart_type,
+            "metadata": cfg.get("metadata", {}),
+            "calibration": px_calib.to_dict(),
+            "calibration_source": "embedded",
+            "image_size": panel.size,
+            "rect_pts": list(panel.clip),
+            "dpi": dpi,
+            "numeric_axes": {"x":x_is_numeric, "y":y_is_numeric},
+            "warnings": warnings,
+            "review_required": True,
             "pdf_path": str(src.resolve()),
             "page": int(page_number),
             "axis_diagnostics": diagnostics,

@@ -21,6 +21,7 @@ from .batch import run_batch
 from .jobs import CHART_TYPES, run_chart
 from .extractors import crop_region_zoom, prepare_calibration_view
 from .pdf_extract import crop_pdf_region, extract_pdf_vector_plot, inspect_pdf_figures
+from .vector_features import OPTIONS as VECTOR_OPTIONS
 
 
 def _ensure_utf8_stdio() -> None:
@@ -72,6 +73,9 @@ def main(argv: list[str] | None = None) -> int:
     p_vec.add_argument("pdf", type=Path)
     p_vec.add_argument("--page", type=int, required=True)
     p_vec.add_argument("--rect", type=str, default=None, help="Optional normalized x0,y0,x1,y1")
+    p_vec.add_argument("--type", choices=["auto", *VECTOR_OPTIONS], default=None,
+                       help="Use auto for curves and bars, or request a specific geometry.")
+    p_vec.add_argument("--config",type=Path,help="Optional JSON for shared axes, masks and series.")
     p_vec.add_argument("--out-csv", type=Path, default=None)
     p_vec.add_argument("--verify", type=Path, default=None)
     p_vec.add_argument("--dpi", type=int, default=250)
@@ -136,10 +140,17 @@ def _execute(args: argparse.Namespace) -> int:
             make_calibration_view=not args.no_calib,
         )
     elif args.cmd == "pdf-vector":
+        cfg = json.loads(args.config.read_text(encoding="utf-8-sig")) if args.config else {}
+        if not isinstance(cfg,dict):
+            raise ValueError("PDF config must be an object")
+        kind = cfg.pop("chart_type", args.type or "auto")
+        if args.type and kind != args.type:
+            raise ValueError("--type conflicts with chart_type in the config")
         result = extract_pdf_vector_plot(
             args.pdf,
             args.page,
             rect_norm=_parse_float_list(args.rect) if args.rect else None,
+            chart_type=kind, config=cfg,
             output_csv=args.out_csv,
             verify_image=args.verify,
             dpi=args.dpi,
@@ -172,7 +183,7 @@ def _execute(args: argparse.Namespace) -> int:
             raise ValueError("Use the automatic summary.json in the batch folder or --json-out outside it")
         result = run_batch(args.manifest, args.out_dir)
     else:  # pragma: no cover
-        parser.error(f"Unknown command: {args.cmd}")
+        raise ValueError(f"Unknown command {args.cmd}")
 
     json_text = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
     if args.json_out is not None:

@@ -30,6 +30,8 @@ graph-digitizer pdf-vector paper.pdf --page 3 --rect 0.08,0.10,0.49,0.52 --out-c
 
 Pages start at 1. The rectangle is left, top, right, bottom in fractions of the page. Include tick labels, any exponent, and just the target panel. MCP equivalents are `pdf_inspect_figures` and `pdf_extract_vector_plot`.
 
+For scatter plots and lines with symbols, use `pdf-vector --type scatter` to separate the printed markers from any fitted curve. For plots sharing ticks across panels, manual calibration can also be used with PDF geometry. See [vector job examples](references/vector-jobs.md) for error lines, masks and crop coordinates.
+
 Try vectors on plots with selectable ticks and vector paths. Check `success`, `axis_diagnostics`, tick values, axis sides, scale, offset, multiplier and the overlay. Require a fit for each numeric axis (R² at least 0.995). Two ticks alone cannot distinguish linear and log scales. A high R² cannot verify the units or the series assignment. If a numeric axis is missing, competing scales exist or the overlay misses an element, calibrate it separately.
 
 ```sh
