@@ -15,7 +15,7 @@
 ## 2. 目录与模块结构
 
 - `graph_digitizer/core.py`：线性/对数坐标映射（边界值或多刻度拟合与独立检查）、开放 L 形/全框绘图区检测、前景调色板提取、RGB/CIE Lab 颜色距离计算、CSV/JSON 导出。
-- `graph_digitizer/vector_geometry.py` 处理页面坐标与裁切图像素的换算。`vector_features.py` 按图形类型分派任务，`vector_markers.py` 单独提取散点和误差端点。
+- `graph_digitizer/vector_geometry.py` 处理页面坐标与裁切图像素的换算。`vector_features.py` 按图形类型分派任务，`vector_markers.py` 单独提取散点和误差端点。`vector_boxes.py` 读取矩形箱线图，`vector_traces.py` 处理单值曲线与阴影带，`sampling.py` 按指定横坐标读数并记录缺失位置。
 - `graph_digitizer/pdf_extract.py`：中英文图注发现、300–350 DPI 图区与子图裁切、原生与三线表 CSV 导出、矢量 PDF 坐标轴拟合（含 `x_scale`/`y_scale`/`bar_orientation` 输出）及柱状图/误差棒/贝塞尔与单色曲线/混合面板直提。
 - `graph_digitizer/extractors.py`：像素标尺图、4 倍放大镜、遮罩排除（`exclude_boxes`）、多曲线追踪、垂直/水平及描边柱状图与误差棒、置信带（`extract_curve_band`）、散点图、保留 `group`/`stat` 元数据的点读换算及复核图渲染。
 - `graph_digitizer/jobs.py` 让命令行和 MCP 共用同一套读图、校准、数量核对与输出步骤。

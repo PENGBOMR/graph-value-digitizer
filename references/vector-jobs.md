@@ -29,6 +29,30 @@ Without a config the reader looks for all supported shapes, with error-line dete
 - Small boxed text areas inside the plot are flagged and excluded as possible legends. Check orange masks. Use `"exclude_legends":false` to disable this, then provide `exclude_boxes` manually where necessary. Unboxed legends and unsupported marker shapes require particular attention.
 - Both axes must be numeric for scatter plots. When the PDF combines graphics with a raster layer, the symbols may exist only in that layer. Use calibrated image extraction if the number, shape or positions of the recovered points disagree with the panel.
 
+## Box plots
+
+Select `pdf-vector --type box` for rectangular boxes. The default orientation is vertical. Use `"orientation":"horizontal"` for horizontal boxes. Only the value axis must be numeric. If the PDF labels are fragmented, supply `category_labels` in image order (left to right or top to bottom), one label per box. Labels are withheld if the counts disagree.
+
+```json
+{"chart_type":"box","orientation":"vertical","category_labels":["Control","Warm"],"expected_count":2}
+```
+
+Read `q1`, `median`, `q3`, `whisker_low` and `whisker_high` only after confirming the plot's convention. A full-width line inside the rectangle identifies a median candidate. A visible centered stem and cap identify each whisker. Means, notches and outliers are not automatically assigned. Use image-based `points` if the median overlaps an edge or a box has no matching cap.
+
+## Selected curves and shaded bands
+
+The default PDF mode reads curves and bars. For specific X positions or a shaded band, provide a named `series_list` with explicit PDF ink colors. For `--type curve` match the stroke. For `--type ribbon` match the fill before transparency blending and, when present, give the distinct centre line color. Tolerance is RGB distance (default 10). Set `min_span_pt` to restrict short paths. Paths that double back in X, step discontinuities and non-monotone polygon sides require separate handling.
+
+```json
+{
+  "chart_type":"ribbon",
+  "series_list":[{"name":"A","color":[26,145,165],"line_color":[18,69,121]}],
+  "x_values":[1,2,5,7,9,10]
+}
+```
+
+Omit `x_values` for the recovered geometry. With explicit X coordinates check `x_coverage` for missing and ambiguous positions. The reader interpolates within each visible path in displayed coordinates. A disconnected path starts a new `segment_id`. A band is defined by its two boundaries. If a separate centre line is absent, ambiguous or interrupted, `y_mid` is null. This differs from the older raster ribbon convention. Sampled geometry includes curve approximations and is not the original study data.
+
 ## Shared ticks and outlined labels
 
 If labels are printed only on a neighboring panel, verify that the grid positions, axis spacing and units agree. Crop the panel with `pdf-crop` and supply the exact `image_size` [width, height] and a pixel calibration measured on this crop. Reuse the same page, rectangle and DPI for `pdf-vector`. These commands have different default DPIs. Specify the same DPI explicitly. Never transfer pixel positions across resized images.

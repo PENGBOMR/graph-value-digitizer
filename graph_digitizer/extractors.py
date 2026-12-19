@@ -414,6 +414,17 @@ def _trace_curve(
     return _sample_segments(points, samples, max_gap, excluded_full)
 
 
+def _trace_roi(roi,width,height,inset):
+    if type(inset) is not int or inset<0:
+        raise ValueError("frame_inset must be a nonnegative number of pixels")
+    left,top,right,bottom=_normalise_roi(roi,width,height)
+    if inset==2 and min(right-left,bottom-top)<=12:
+        inset=0
+    if 2*inset>=min(right-left,bottom-top):
+        raise ValueError("frame_inset leaves no plot area")
+    return left+inset,top+inset,right-inset,bottom-inset
+
+
 def extract_multi_curves(
     image_rgb: np.ndarray,
     calibration: AxisCalibration,
@@ -423,6 +434,7 @@ def extract_multi_curves(
     color_space: str = "lab",
     track_continuity: bool = True,
     exclude_boxes: Sequence[Sequence[float]] | None = None,
+    frame_inset: int = 2,
 ) -> list[dict[str, Any]]:
     """Trace curves without filling gaps by default.
 
@@ -431,10 +443,7 @@ def extract_multi_curves(
     """
     height, width = image_rgb.shape[:2]
     eff_roi = list(roi) if roi is not None else calibration.plot_box()
-    # Inset 2 px to avoid touching black frame borders
-    l, t, r, b = _normalise_roi(eff_roi, width, height)
-    if r - l > 12 and b - t > 12:
-        eff_roi = [l + 2, t + 2, r - 2, b - 2]
+    eff_roi = _trace_roi(eff_roi,width,height,frame_inset)
 
     excluded_full = _build_exclusion_mask(height, width, exclude_boxes)
 
@@ -468,6 +477,7 @@ def extract_curve_band(
     track_continuity: bool = True,
     exclude_boxes: Sequence[Sequence[float]] | None = None,
     min_band_height: int = 2,
+    frame_inset: int = 2,
 ) -> list[dict[str, Any]]:
     """Extract shaded confidence/SD/CI ribbons as ``(series, x, y_low, y_mid, y_high)``.
 
@@ -480,9 +490,7 @@ def extract_curve_band(
     """
     height, width = image_rgb.shape[:2]
     eff_roi = list(roi) if roi is not None else calibration.plot_box()
-    left, top, right, bottom = _normalise_roi(eff_roi, width, height)
-    if right - left > 12 and bottom - top > 12:
-        left, top, right, bottom = left + 2, top + 2, right - 2, bottom - 2
+    left, top, right, bottom = _trace_roi(eff_roi,width,height,frame_inset)
 
     crop = image_rgb[top : bottom + 1, left : right + 1]
     bg_rgb = _estimate_plot_background_rgb(crop)
@@ -533,6 +541,7 @@ def extract_curve_band(
         max_gap = _max_gap(spec)
         max_internal_gap = _max_gap(spec, "max_internal_gap", 12)
         col_rows: list[tuple[float, float, float, float]] = []
+        mid_flags = []
         prev_top: float | None = None
         prev_bot: float | None = None
         prev_x_idx: int | None = None
@@ -593,11 +602,13 @@ def extract_curve_band(
             ].any():
                 prev_top = prev_bot = None
                 continue
+            has_mid = False
             if line_mask is not None:
                 ly_start = int(y_top_rel)
                 ly_end = int(y_bot_rel)
                 l_ys = np.flatnonzero(line_mask[ly_start : ly_end + 1, x_index])
                 if l_ys.size:
+                    has_mid = True
                     y_mid_rel = float(np.median(l_ys + ly_start))
                 else:
                     y_mid_rel = 0.5 * (y_top_rel + y_bot_rel)
@@ -608,18 +619,22 @@ def extract_curve_band(
             prev_bot = y_bot_rel
             prev_x_idx = x_index
             col_rows.append((left + float(x_index), top + y_top_rel, top + y_mid_rel, top + y_bot_rel))
+            mid_flags.append(float(has_mid))
 
         segments = _sample_segments(col_rows, samples, max_gap, excluded_full)
+        columns = np.array([r[0] for r in col_rows])
         for segment_id, segment in enumerate(segments, 1):
             xs_px, yt_px, ym_px, yb_px = segment.T
             x_data, y_top_data = calibration.pixel_to_data(xs_px, yt_px)
             _, y_mid_data = calibration.pixel_to_data(xs_px, ym_px)
             _, y_bot_data = calibration.pixel_to_data(xs_px, yb_px)
-            for xv, ya, ym, yb in zip(x_data, y_top_data, y_mid_data, y_bot_data):
+            flags = np.interp(xs_px,columns,mid_flags)
+            for xv, ya, ym, yb, flag in zip(x_data, y_top_data, y_mid_data, y_bot_data, flags):
                 lo, hi = sorted((float(ya), float(yb)))
                 row = {
                     "series": name, "x": float(xv), "y_low": lo,
                     "y_mid": float(np.clip(ym, lo, hi)), "y_high": hi,
+                    "mid_source": "line" if flag==1 else "geometric" if flag==0 else "mixed",
                 }
                 if len(segments) > 1:
                     row["segment_id"] = segment_id
@@ -1430,6 +1445,8 @@ def render_verification_overlay(
     ribbons: Sequence[dict[str, Any]] | None = None,
     exclude_boxes: Sequence[Sequence[float]] | None = None,
     intervals: Sequence[dict[str, Any]] | None = None,
+    boxes: Sequence[dict[str, Any]] | None = None,
+    numeric_axes: dict[str,bool] | None = None,
 ) -> Path:
     """Render visual QA overlay showing calibration frame, masks, and every extracted datum."""
     height, width = image_rgb.shape[:2]
@@ -1456,7 +1473,8 @@ def render_verification_overlay(
             col = palette_overlay[s_idx % len(palette_overlay)]
             xs = np.asarray([r["x"] for r in rows], dtype=np.float64)
             y_hi = np.asarray([r["y_high"] for r in rows], dtype=np.float64)
-            y_mid = np.asarray([r["y_mid"] for r in rows], dtype=np.float64)
+            y_mid = np.asarray([r["y_mid"] if r.get("mid_source","line")=="line" else np.nan
+                                for r in rows], dtype=np.float64)
             y_lo = np.asarray([r["y_low"] for r in rows], dtype=np.float64)
             px_hi, py_hi = calibration.data_to_pixel(xs, y_hi)
             px_mid, py_mid = calibration.data_to_pixel(xs, y_mid)
@@ -1464,6 +1482,10 @@ def render_verification_overlay(
             upper_pts = [(float(a), float(b)) for a, b in zip(px_hi, py_hi)]
             mid_pts = [(float(a), float(b)) for a, b in zip(px_mid, py_mid)]
             lower_pts = [(float(a), float(b)) for a, b in zip(px_lo, py_lo)]
+            if rows[0].get("sample_method"):
+                for high,mid,low in zip(upper_pts,mid_pts,lower_pts):
+                    ribbon_series.append((col,[high],[mid],[low]))
+                continue
             if len(upper_pts) >= 2:
                 poly = upper_pts + list(reversed(lower_pts))
                 tdraw.polygon(poly, fill=(col[0], col[1], col[2], 45))
@@ -1483,9 +1505,16 @@ def render_verification_overlay(
     # 1. Calibration frame in lime green
     x0, y0, x1, y1 = calibration.plot_box()
     draw.rectangle([x0, y0, x1, y1], outline=(0, 200, 70), width=2)
-    draw.text((x0 + 4, max(2, y0 - 16)), f"Y={calibration.y_data_max:g}", fill=(0, 150, 40), font=font)
-    draw.text((x0 + 4, y1 + 3), f"X={calibration.x_data_min:g}, Y={calibration.y_data_min:g}", fill=(0, 150, 40), font=font)
-    draw.text((max(2, x1 - 95), y1 + 3), f"X={calibration.x_data_max:g}", fill=(0, 150, 40), font=font)
+    show=numeric_axes or {"x":True,"y":True}
+    if show["y"]:
+        draw.text((x0 + 4, max(2, y0 - 16)), f"Y={calibration.y_data_max:g}", fill=(0, 150, 40), font=font)
+    bottom_labels=[]
+    if show["x"]:
+        bottom_labels.append(f"X={calibration.x_data_min:g}")
+        draw.text((max(2, x1 - 95), y1 + 3), f"X={calibration.x_data_max:g}", fill=(0, 150, 40), font=font)
+    if show["y"]:
+        bottom_labels.append(f"Y={calibration.y_data_min:g}")
+    draw.text((x0 + 4,y1 + 3),", ".join(bottom_labels),fill=(0,150,40),font=font)
 
     # 2. Ribbons (upper, lower, and center envelopes)
     for col, upper_pts, mid_pts, lower_pts in ribbon_series:
@@ -1493,7 +1522,11 @@ def render_verification_overlay(
             draw.line(upper_pts, fill=col, width=2)
             draw.line(lower_pts, fill=col, width=2)
             for p_a, p_b in zip(mid_pts[:-1], mid_pts[1:]):
-                _draw_dashed_line(draw, p_a, p_b, fill=(30, 30, 30), width=1, dash=4, gap=3)
+                if math.isfinite(p_a[1]) and math.isfinite(p_b[1]):
+                    _draw_dashed_line(draw, p_a, p_b, fill=(30, 30, 30), width=1, dash=4, gap=3)
+        elif upper_pts and math.isfinite(mid_pts[0][1]):
+            x,y=mid_pts[0]
+            draw.ellipse([x-2,y-2,x+2,y+2],fill=(240,40,80))
         step = max(1, len(upper_pts) // 20)
         for a, b in upper_pts[::step]:
             draw.ellipse([a - 2, b - 2, a + 2, b + 2], outline=(20, 20, 20), fill=col)
@@ -1508,7 +1541,7 @@ def render_verification_overlay(
             ys = np.asarray([r["y"] for r in rows], dtype=np.float64)
             px, py = calibration.data_to_pixel(xs, ys)
             pts = [(float(a), float(b)) for a, b in zip(px, py)]
-            if len(pts) >= 2:
+            if len(pts) >= 2 and not rows[0].get("sample_method"):
                 draw.line(pts, fill=col, width=2)
             for a, b in pts[:: max(1, len(pts) // 25)]:
                 draw.ellipse([a - 3, b - 3, a + 3, b + 3], outline=(20, 20, 20), fill=col)
@@ -1565,6 +1598,10 @@ def render_verification_overlay(
                     end = float(pt[key])
                     draw.line([(end,py-4),(end,py+4)],fill=(255,40,0),width=2)
 
+    if boxes:
+        from .vector_boxes import draw_boxes
+
+        draw_boxes(draw,boxes,calibration)
     if intervals:
         from .intervals import draw_intervals
 

@@ -695,6 +695,39 @@ def _match_marks(labels: list[_Tick], marks: list[tuple[float, float]]) -> list[
     return aligned if len(aligned) == len(labels) else labels
 
 
+def _two_tick_scale(pairs: list[tuple[float,float]], marks: list[tuple[float,float]]) -> tuple[str|None,int]:
+    """Use interior tick spacing as independent evidence when only two labels are printed."""
+    (start,a),(stop,b) = sorted(pairs)
+    if min(a,b)<=0:
+        return "linear",0
+    span = stop-start
+    inner = np.array(sorted(set(p for p,_ in marks if start+.5 < p < stop-.5)))
+    if len(inner)<2:
+        return None,len(inner)
+    tolerance = min(.45, .1*span/(len(inner)+1))
+    regular = np.linspace(start,stop,len(inner)+2)[1:-1]
+    if np.max(abs(inner-regular))<=tolerance:
+        return "linear",len(inner)
+    # Tick locations at 2, 3, ... 9 times a power of ten. Require at least
+    # three distinct matches, including marks away from both frame edges.
+    log_a,log_b = math.log10(a),math.log10(b)
+    if log_b==log_a or len(inner)<3:
+        return None,len(inner)
+    first,last = sorted((log_a,log_b))
+    grid = np.array([p+math.log10(k) for p in range(math.floor(first),math.floor(last)+1)
+                     for k in range(1,10)])
+    grid = grid[(grid>first+1.e-9)&(grid<last-1.e-9)]
+    positions = np.sort(start+(grid-log_a)*span/(log_b-log_a))
+    if len(positions)>=len(inner):
+        nearest = np.searchsorted(positions,inner)
+        left = np.maximum(nearest-1,0)
+        right = np.minimum(nearest,len(positions)-1)
+        indexes = np.where(abs(positions[left]-inner)<abs(positions[right]-inner),left,right)
+        if len(set(indexes))==len(inner) and np.max(abs(positions[indexes]-inner))<=tolerance:
+            return "log",len(inner)
+    return None,len(inner)
+
+
 def _resolve_axis(
     sides: dict[str, list[_Tick]],
     marks: dict[str, list[tuple[float, float]]],
@@ -704,6 +737,7 @@ def _resolve_axis(
 ) -> tuple[_Fit | None, dict[str, Any], str | None]:
     """Choose a side, record the labels and residuals, and reject conflicting axes."""
     fits: list[tuple[str, _Fit]] = []
+    evidence: dict[str, tuple[str|None,int]] = {}
     matched = {side: _match_marks(ticks, marks[side]) for side, ticks in sides.items()}
     for side, ticks in matched.items():
         multiplier, offset = transforms.get(side, (1.0, 0.0))
@@ -712,6 +746,13 @@ def _resolve_axis(
             return None, {"side": side}, f"Non-finite tick value on the {side} axis."
         fit = _fit_axis_auto(actual)
         if fit is not None and fit[2] >= 0.995:
+            if fit[3]==2:
+                pairs=_dedup_axis_ticks(actual)
+                evidence[side]=_two_tick_scale(pairs,marks[side])
+                if evidence[side][0]=="log":
+                    log_fit=_fit_linear_axis([(c,math.log10(v)) for c,v in pairs])
+                    if log_fit is not None:
+                        fit=(*log_fit,"log")
             fits.append((side, fit))
     if not fits:
         return None, {
@@ -739,13 +780,23 @@ def _resolve_axis(
         max(ticks, key=lambda row: abs(row["residual_pt"]))["used"] = False
         warnings.append(f"An inconsistent {side} tick was omitted. Check the labels and any axis break.")
     if n == 2:
-        warnings.append(f"Only two {side} ticks. The linear scale is assumed and R² cannot validate it.")
+        inferred,count=evidence[side]
+        if inferred is None:
+            message=f"Two positive {side} labels cannot distinguish linear and log scales. Supply manual calibration."
+            return None,{"side":side,"ticks_used":0,"ticks":ticks,"scale":None,
+                         "ambiguous_scale":True,"interior_marks":count},message
+        if count:
+            warnings.append(f"Only two {side} labels. {count} interior marks support the {scale} scale. Verify visually.")
+        else:
+            warnings.append(f"Only two {side} labels. The linear scale cannot be independently checked.")
     info = {
         "side": side, "scale": scale, "multiplier": multiplier, "offset": offset,
         "position_source": "tick_marks" if matched[side] is not sides[side] else "text_centers",
         "ticks_used": n, "r2": r2, "ticks": ticks,
         "max_residual_pt": max(abs(t["residual_pt"]) for t in ticks if t["used"]),
     }
+    if n==2:
+        info["interior_marks"]=evidence[side][1]
     if len(fits) > 1:
         other, (m, b, other_r2, other_n, other_scale) = fits[1]
         # Assess disagreement in PDF points, independent of data units.
@@ -1527,6 +1578,20 @@ def extract_pdf_vector_plot(
             {"bottom": x_tick_bottom, "top": x_tick_top}, marks,
             transforms, (ax_left, ax_right), warnings,
         )
+        # A categorical dimension is used only to order boxes or bars. Never
+        # interpret an ambiguous positive pair as numeric coordinates.
+        if chart_type=="box":
+            if cfg.get("orientation","vertical")=="vertical":
+                x_error=None
+            else:
+                y_error=None
+        elif chart_type=="auto":
+            if x_error and x_info.get("ambiguous_scale") and y_fit:
+                warnings.append(x_error)
+                x_error=None
+            if y_error and y_info.get("ambiguous_scale") and x_fit:
+                warnings.append(y_error)
+                y_error=None
         diagnostics = {"x": x_info, "y": y_info, "warnings": warnings}
         if x_error or y_error:
             return {
@@ -1589,7 +1654,7 @@ def extract_pdf_vector_plot(
 
         if chart_type != "auto":
             return read_features(page,panel,drawings,chart_type,cfg,output_csv,verify_image,
-                                 original_image,pts_calib,diagnostics)
+                                 original_image,pts_calib,diagnostics,{"x":x_cat_labels,"y":y_cat_labels})
 
         if x_is_numeric and y_is_numeric and has_marker_series(drawings, tuple(pts_calib.plot_box())):
             warnings.append("Repeated marker shapes detected. Run pdf-vector --type scatter to read "
@@ -2267,6 +2332,7 @@ def extract_pdf_vector_plot(
                 verify_image,
                 curves=vec_curves or None,
                 bars=bars_for_overlay or None,
+                numeric_axes={"x":x_is_numeric,"y":y_is_numeric},
             )
             verify_path_str = str(vpath.resolve())
 

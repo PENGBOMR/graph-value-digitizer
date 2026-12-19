@@ -14,12 +14,13 @@ from .extractors import (
     extract_scatter_points, render_verification_overlay,
 )
 from .intervals import digitize_intervals
+from .sampling import at_positions, report_missing
 
 _AUTO = {"curve": extract_multi_curves, "ribbon": extract_curve_band,
          "scatter": extract_scatter_points, "bar": extract_bar_chart}
 CHART_TYPES = (*_AUTO, "points", "interval")
 _COMMON = {"calibration", "exclude_boxes", "metadata", "expected_count", "output_csv", "verify_image"}
-_TRACK = {"samples", "track_continuity"}
+_TRACK = {"samples", "track_continuity", "x_values", "frame_inset"}
 _ERROR = {"error_bar_color", "error_bar_tolerance", "detect_error_bars"}
 _OPTIONS = {
     "curve": _TRACK,
@@ -71,6 +72,8 @@ def _validate_options(cfg: dict, kind: str) -> list[str]:
     for key in ("min_area", "max_area", "min_bar_width", "min_bar_height", "min_band_height", "expected_count"):
         if key in cfg and (type(cfg[key]) is not int or cfg[key] < 1):
             raise ValueError(f"{key} must be a positive integer")
+    if "x_values" in cfg and (cfg.get("samples") is not None or cfg["x_values"] is None):
+        raise ValueError("Use x_values alone, without a samples count")
     if cfg.get("samples") is not None and (type(cfg["samples"]) is not int or cfg["samples"] < 2):
         raise ValueError("samples must be null or an integer >= 2")
     if cfg.get("min_area", 6) > cfg.get("max_area", 2500):
@@ -152,9 +155,16 @@ def run_chart(image_path: str | Path, chart_type: str, config: dict[str, Any], *
             warnings.append(f"{a}: only two reference ticks. Verify scale and a third tick if available.")
         if any(not 0 <= t["pixel"] <= (w if a == "x" else h) for t in info["ticks"]):
             warnings.append(f"{a}: reference pixels outside the image. Check crop and DPI.")
+    coverage = {}
     if kind in _AUTO:
         options = {k: v for k, v in config.items() if k not in _COMMON}
+        requested=options.pop("x_values", None)
+        if requested is not None:
+            options["samples"]=None
+            options.setdefault("frame_inset",0)
         records = _AUTO[kind](img, axis, exclude_boxes=boxes, **options)
+        if requested is not None:
+            records,coverage=at_positions(records,requested,axis,names)
         overlay_key = {"curve": "curves", "ribbon": "ribbons", "bar": "bars", "scatter": "scatters"}[kind]
         counts = Counter(r["series"] for r in records)
         missing = [name for name in names if not counts[name]]
@@ -169,7 +179,10 @@ def run_chart(image_path: str | Path, chart_type: str, config: dict[str, Any], *
                         r["category"] = None
                 missing.extend(sorted(mismatched))
         if kind == "ribbon":
-            warnings.append("y_mid can be the geometric centre of the band. Verify the centre line separately.")
+            inferred=sum(r["mid_source"]!="line" for r in records)
+            if inferred:
+                warnings.append(f"{inferred} y_mid values use a geometric midpoint in whole or part. "
+                                "Check mid_source. Do not treat these values as reported means.")
         if config.get("roi"):
             l, t, r, b = config["roi"]
             x0, y0, x1, y1 = axis.plot_box()
@@ -199,6 +212,7 @@ def run_chart(image_path: str | Path, chart_type: str, config: dict[str, Any], *
             if any(r["low"] is None or r["high"] is None for r in records):
                 warnings.append("Some intervals have only one observed endpoint. Missing endpoints are null.")
         missing = []
+    x_complete = report_missing(coverage,warnings)
     expected = config.get("expected_count")
     if expected is not None and expected != len(records):
         warnings.append(f"Expected {expected} records, found {len(records)}.")
@@ -208,10 +222,12 @@ def run_chart(image_path: str | Path, chart_type: str, config: dict[str, Any], *
         "version": __version__, "image_path": str(source), "image_size": [w, h], "chart_type": kind,
         "calibration": axis.to_dict(), "axis_diagnostics": diagnostics,
         "metadata": config.get("metadata", {}), "warnings": warnings,
-        "success": bool(records) and not missing and expected in (None, len(records)),
+        "success": bool(records) and not missing and x_complete and expected in (None, len(records)),
         "review_required": True, "record_count": len(records), "records": records,
         "output_csv": None, "verify_image": None,
     }
+    if coverage:
+        result["x_coverage"]=coverage
     if kind in {"interval", "points"}:
         result["one_pixel_ranges"] = [_pixel_sensitivity(axis, row, kind) for row in records]
     # Refuse non-portable NaN/Infinity before writing any rows.
@@ -221,6 +237,8 @@ def run_chart(image_path: str | Path, chart_type: str, config: dict[str, Any], *
                                               exclude_boxes=boxes, **{overlay_key: records})
         result["verify_image"] = str(overlay.resolve())
     if output_csv:
-        export = [{k: v for k, v in r.items() if k not in _CSV_SKIP} for r in records]
+        # Keep the existing default CSV columns for raster ribbons.
+        skip = _CSV_SKIP if coverage else _CSV_SKIP | {"mid_source"}
+        export = [{k: v for k, v in r.items() if k not in skip} for r in records]
         result["output_csv"] = str(write_records_csv(export, output_csv).resolve())
     return result

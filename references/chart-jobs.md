@@ -33,6 +33,14 @@ For missing caps, mixed colors, hollow markers or overlapping rows, magnify the 
 
 The endpoints are absolute X pixels for horizontal intervals or Y pixels for vertical intervals. The order is arbitrary. One missing endpoint stays null, including on a reversed axis. Never use a truncation arrow as a cap. For categorical rows, keep `label` and use explicit row indices for the nonnumeric coordinate. Report `estimate`, `low`, `high` and units. Only call an interval a confidence interval if the source says so.
 
+## Read only the requested X positions
+
+For raster curves or ribbons, replace `samples` with `"x_values": [0, 7, 14, 28]` in axis units. Each position must be distinct. The reader checks the original columns before sampling. Interpolation follows the displayed trace in linear or logarithmic coordinates, within a single segment. A row describes a plot reading, never a study replicate. Each series lists missing or ambiguous X positions in `x_coverage`. Partial coverage sets `success` to false.
+
+With `x_values` the default frame inset is zero to keep endpoints. Other jobs normally exclude two pixels at the edges to avoid dark axes. Set `frame_inset` in original pixels to override it. Inspect any point sitting on an axis or tick line.
+
+For raster ribbons check `mid_source` in JSON. A visible centre line is labeled `line`, a pixel midpoint `geometric`, and a mixture `mixed`. The original five-column CSV format is preserved unless `x_values` or segmentation adds fields. Never substitute a geometric midpoint for a measured central estimate.
+
 ## Curves and scatter
 
 ```json

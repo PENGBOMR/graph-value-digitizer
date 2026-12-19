@@ -11,8 +11,13 @@ from .core import AxisCalibration, calibrate_axes, validate_calibration_options,
 from .extractors import render_verification_overlay
 from .vector_geometry import Panel, within
 from .vector_markers import scatter_records
+from .vector_boxes import box_records
+from .vector_traces import trace_records
 
 OPTIONS = {
+    "box": {"orientation", "category_labels"},
+    "curve": {"series_list", "x_values", "min_span_pt"},
+    "ribbon": {"series_list", "x_values", "min_span_pt"},
     "scatter": {"min_marker_pt", "max_marker_pt", "error_axes", "series_list"},
 }
 
@@ -80,6 +85,7 @@ def read_features(
     original_image: str | Path | None,
     axis: AxisCalibration | None = None,
     diagnostics: dict | None = None,
+    category_ticks: dict | None = None,
 ) -> dict[str, Any]:
     unknown = (
         config.keys()
@@ -122,9 +128,34 @@ def read_features(
     overlay = {}
     numeric = {a: bool(diagnostics[a]["tick_count" if manual else "ticks_used"]) for a in "xy"}
     reason = None
-    if not all(numeric.values()):
+    coverage = {}
+    if kind == "box":
+        vertical = config.get("orientation", "vertical") == "vertical"
+        value_key, category_key = ("y", "x") if vertical else ("x", "y")
+        if not numeric[value_key]:
+            reason = f"Missing numeric {value_key.upper()} axis for box values."
+            records, complete = [], False
+        else:
+            labels = (category_ticks or {}).get(category_key, [])
+            records, complete = box_records(drawings, axis, bounds, masks, config, warnings, labels)
+            overlay["boxes"] = []
+            for r in records:
+                origin = panel.pixels.x0 if vertical else panel.pixels.y0
+                overlay["boxes"].append(
+                    dict(
+                        r,
+                        center_pixel=r["center_pt"] * panel.scale - origin,
+                        width_pixel=r["width_pt"] * panel.scale,
+                    )
+                )
+    elif not all(numeric.values()):
         reason = f"PDF {kind} needs two numeric axes. Use calibration and image_size for shared axes."
         records, complete = [], False
+    elif kind in ("curve", "ribbon"):
+        records, complete, coverage = trace_records(
+            drawings, axis, bounds, masks, config, warnings, ribbon=kind == "ribbon"
+        )
+        overlay["ribbons" if kind == "ribbon" else "curves"] = records
     else:
         records, complete = scatter_records(drawings, axis, bounds, masks, config, warnings)
         overlay["scatters"] = [_point_pixels(row, px_axis) for row in records]
@@ -166,12 +197,16 @@ def read_features(
         "output_csv": None,
         "verify_image": None,
     }
+    if coverage:
+        result["x_coverage"] = coverage
     if reason:
         result["reason"] = reason
     if verify_image or original_image:
         image = panel.image(page, original_image)
         if verify_image:
-            path = render_verification_overlay(image, px_axis, verify_image, exclude_boxes=mask_px, **overlay)
+            path = render_verification_overlay(
+                image, px_axis, verify_image, exclude_boxes=mask_px, numeric_axes=numeric, **overlay
+            )
             result["verify_image"] = str(path.resolve())
     if output_csv and records:
         export_rows = [{k: v for k, v in row.items() if k != "color_rgb"} for row in records]

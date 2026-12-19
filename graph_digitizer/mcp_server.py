@@ -183,7 +183,8 @@ if FastMCP is not None:
         chart_type: str = "auto",
         config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Use auto for curves and bars, scatter for vector markers and optional error lines.
+        """Use auto for curves and bars, scatter for markers, box for rectangular box plots,
+        curve or ribbon with a series_list for selected paths and optional x_values.
         Supply config with calibration, image_size and roi in crop pixels for shared axes.
 
         Validates linear tick calibration with R^2 >= 0.995. Returns ``success=False`` cleanly
@@ -243,7 +244,7 @@ if FastMCP is not None:
         calibration: dict[str, Any],
         series_list: list[dict[str, Any]],
         roi: list[float] | None = None,
-        samples: int = 100,
+        samples: int | None = 100,
         color_space: str = "lab",
         orientation: str = "vertical",
         baseline_data: float = 0.0,
@@ -264,6 +265,8 @@ if FastMCP is not None:
         min_band_height: int = 2,
         metadata: dict[str, Any] | None = None,
         expected_count: int | None = None,
+        x_values: list[float] | None = None,
+        frame_inset: int | None = None,
     ) -> dict[str, Any]:
         """Unified multi-chart extractor for ``curve``, ``bar``, ``scatter``, or ``ribbon`` plots + visual QA overlay.
 
@@ -280,7 +283,15 @@ if FastMCP is not None:
         if expected_count is not None:
             cfg["expected_count"] = expected_count
         if kind in {"curve", "ribbon"}:
-            cfg.update(samples=samples, track_continuity=track_continuity)
+            cfg["track_continuity"]=track_continuity
+            if x_values is None:
+                cfg["samples"]=samples
+            else:
+                cfg["x_values"]=x_values
+            if frame_inset is not None:
+                cfg["frame_inset"]=frame_inset
+        elif x_values is not None or frame_inset is not None:
+            raise ValueError("x_values and frame_inset require a curve or ribbon")
         if kind == "ribbon":
             cfg.update(min_band_height=min_band_height)
         if kind in {"bar", "scatter"}:

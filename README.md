@@ -1,8 +1,15 @@
-# Graph Value Digitizer 0.5
+# Graph Value Digitizer 0.6
 
 从论文 PDF 和二维图表提取数据，导出 CSV、JSON 和叠加在原图上的复核标记。支持中文、英文图注与表格、曲线、阴影带、散点、横竖柱图、误差棒、箱线图和森林图。
 
 *Digitize scientific plots and PDF tables locally with calibrated coordinates, reproducible batch jobs and visual checks.*
+
+## 0.6 的新功能
+
+- 用 `pdf-vector --type box` 读取矩形箱线图，分别导出中位数、两个四分位数和可见的须端。不会把均值符号或离群点当成须端。
+- 用 `pdf-vector --type curve` 或 `--type ribbon` 按颜色挑出指定曲线或阴影带。只在能确认中心线时报告矢量带的中间值。
+- 曲线和阴影带支持 `x_values`，按用户指定的时间、浓度或深度读数。断线、遮挡或同色曲线交叠处的缺失位置会写入 `x_coverage`。
+- 如果 PDF 轴上只有两个正值，程序会查次刻度能否区分线性和对数间距。无法判断时，需用图中明确的比例尺单独校准。
 
 ## 0.5 的新功能
 
@@ -23,6 +30,7 @@
 |---|---|---|---|
 | 整篇论文 PDF 扫描中英文图表与三线表 | `pdf_inspect_figures` | `pdf-inspect` | 高清图裁切 PNG、整页预览、中英文图注清单、表格 CSV |
 | 多面板子图（Panel a/b/c）超清裁切 | `pdf_crop_panel` | `pdf-crop` | 350 DPI 子图 PNG + 自动附带标定网格图 `*_calib.png` |
+| 矢量箱线图、指定曲线和阴影带 | `pdf_extract_vector_plot` | `pdf-vector --type box\|curve\|ribbon` | [按图形选取及指定横坐标](references/vector-jobs.md) |
 | 矢量散点与横纵误差线 | `pdf_extract_vector_plot` | `pdf-vector --type scatter` | 标记中心、端点、形状和图上位置 |
 | 现代矢量 PDF 曲线 / 柱状图+误差棒直提 | `pdf_extract_vector_plot` | `pdf-vector` | CSV（混合面板含 `element_type`）+ 线性/对数拟合 $R^2$ + `*_verify.png` |
 | 光栅图生成标定标尺与色板图 | `chart_calibration_view` | `calib-view` | 带像素坐标网格、自动轴框与 RGB 色板的参考图 |
