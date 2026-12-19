@@ -215,13 +215,17 @@ if FastMCP is not None:
         output_path: str,
         grid_step: int | None = None,
         roi: list[float] | None = None,
+        picker_html: str | None = None,
     ) -> dict[str, Any]:
-        """Generate an annotated pixel-ruler + palette reference image for native-vision calibration."""
+        """Generate the pixel ruler. Pass picker_html for a self-contained editor of ticks,
+        points, visible interval endpoints and series colors. Retain its source_check in the job.
+        """
         return prepare_calibration_view(
             image_path=image_path,
             output_path=output_path,
             grid_step=grid_step,
             roi=roi,
+            picker_html=picker_html,
         )
 
     @mcp.tool()
@@ -271,6 +275,7 @@ if FastMCP is not None:
         expected_count: int | None = None,
         x_values: list[float] | None = None,
         frame_inset: int | None = None,
+        source_check: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Unified multi-chart extractor for ``curve``, ``bar``, ``scatter``, or ``ribbon`` plots + visual QA overlay.
 
@@ -290,6 +295,8 @@ if FastMCP is not None:
             exclude_boxes=exclude_boxes,
             metadata=metadata or {},
         )
+        if source_check is not None:
+            cfg["source_check"] = source_check
         if expected_count is not None:
             cfg["expected_count"] = expected_count
         if kind in {"curve", "ribbon"}:
@@ -332,6 +339,7 @@ if FastMCP is not None:
         exclude_boxes: list[list[float]] | None = None,
         metadata: dict[str, Any] | None = None,
         expected_count: int | None = None,
+        source_check: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Convert agent-read pixel coordinates directly into calibrated X/Y data + visual overlay.
 
@@ -346,6 +354,8 @@ if FastMCP is not None:
             exclude_boxes=exclude_boxes,
             metadata=metadata or {},
         )
+        if source_check is not None:
+            cfg["source_check"] = source_check
         if expected_count is not None:
             cfg["expected_count"] = expected_count
         return run_chart(image_path, "points", cfg, output_csv=output_csv, verify_image=verify_image)
@@ -363,6 +373,7 @@ if FastMCP is not None:
         interval_style: dict[str, Any] | None = None,
         roi: list[float] | None = None,
         expected_count: int | None = None,
+        source_check: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Convert marked intervals (e.g. forest plots). Each row needs label, x_pixel, y_pixel
         and one or both of start_pixel, end_pixel along the value axis. Omitted bounds stay null.
@@ -380,6 +391,8 @@ if FastMCP is not None:
             cfg["interval_style"] = interval_style
         if roi is not None:
             cfg["roi"] = roi
+        if source_check is not None:
+            cfg["source_check"] = source_check
         if expected_count is not None:
             cfg["expected_count"] = expected_count
         return run_chart(image_path, "interval", cfg, output_csv=output_csv, verify_image=verify_image)

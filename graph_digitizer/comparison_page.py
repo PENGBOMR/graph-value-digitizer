@@ -54,6 +54,29 @@ def _fmt(value):
     )
 
 
+def _cell_value(row, key):
+    raw = row[key]
+    if key in {"reading", "reference"} and row["difference"] is not None:
+        number = float(raw.replace("−", "-"))
+        return f'<td title="{escape(raw)}">{_fmt(number)}</td>'
+    return "<td>" + _fmt(raw) + "</td>"
+
+
+def _value_name(key):
+    names = {
+        "value": ("数值", "Value"),
+        "printed_value": ("格内数值", "Printed value"),
+        "color_value": ("色标估读", "Color reading"),
+        "estimate": ("点估计", "Estimate"),
+        "err_plus": ("正向误差棒长度", "Upper error length"),
+        "err_minus": ("负向误差棒长度", "Lower error length"),
+        "low": ("下限", "Lower limit"),
+        "high": ("上限", "Upper limit"),
+        "median": ("中位数", "Median"),
+    }
+    return _dual(*names[key]) if key in names else escape(key)
+
+
 def _rows_block(rows, keys, open_details, title):
     if not rows:
         return ""
@@ -73,7 +96,7 @@ def _rows_block(rows, keys, open_details, title):
     body = []
     for r in rows[:100]:
         names = " · ".join(escape(r["key." + k]) for k in keys)
-        numbers = "".join("<td>" + _fmt(r[k]) + "</td>" for k in fields)
+        numbers = "".join(_cell_value(r, k) for k in fields)
         lines = f"{_fmt(r['reading_line'])} / {_fmt(r['reference_line'])}"
         style = ' class="warn"' if open_details else ""
         body.append(
@@ -112,7 +135,7 @@ def _card(result, metric, rows):
         f"{_fmt(metric['abs_tol'])} + {_fmt(metric.get('rel_tol', 0))} × |{escape(metric['reference'])}|"
     )
     return (
-        f"<section><header><div><h2>{escape(name)} · {_fmt(info['unit'])}</h2>"
+        f'<section><header><div><h2 title="{escape(name)}">{_value_name(name)} · {_fmt(info["unit"])}</h2>'
         f"<small>{_dual('参考列', 'Reference column')}　{escape(metric['reference'])}</small></div>"
         f'<span class="{badge}">{state}</span></header><div class="stats">{"".join(boxes)}</div>'
         f'<div class="sub">{_dual("允许绝对差", "Allowed absolute difference")} = {tolerance}</div>'

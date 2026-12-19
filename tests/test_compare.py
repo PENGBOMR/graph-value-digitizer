@@ -277,6 +277,15 @@ def test_reordered_identical_tables_warn_while_preserving_distinct_file_digests(
     assert any("independent" in w for w in out["warnings"])
 
 
+def test_html_rounds_numeric_display_only(tmp_path):
+    a, b = files(tmp_path, "group,value\nA,−1.23456789123\n", "id,expected\nA,-1.23456901234\n")
+    result = compare_readings(a, b, config(), report_html=tmp_path / "compare.html")
+    report = Path(result["report_html"]).read_text(encoding="utf-8")
+    assert 'title="−1.23456789123">-1.234568<' in report
+    assert 'title="-1.23456901234">-1.234569<' in report
+    assert result["records"][0]["reading"] == "−1.23456789123"
+
+
 def test_full_data_is_exported_even_when_html_preview_is_shorter(tmp_path):
     text = "group,value\n" + "".join(f"{i:04},2\n" for i in range(151))
     a, b = files(tmp_path, text, text)

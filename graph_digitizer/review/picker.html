@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<link rel="icon" href="data:,">
+<title>Graph Value Digitizer</title><style>/*STYLE*/</style>
+</head>
+<body>
+<script type="application/json" id="source-info">__CROP_METADATA__</script>
+<img id="original" src="data:image/png;base64,__IMAGE_BYTES__" hidden alt="">
+<noscript>请在本地浏览器中允许此页面运行 JavaScript。This local page requires JavaScript.</noscript>
+<header>
+  <div class="line brand">
+    <svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true"><rect width="36" height="36" rx="9" fill="#096852"/>
+    <path d="M8 7v21h21M12 20l6-6 4 3 6-8" stroke="white" stroke-width="1.8" fill="none"/>
+    <circle cx="18" cy="14" r="2" fill="#cef879"/><circle cx="28" cy="9" r="2.5" fill="#cef879"/></svg>
+    <strong>Graph Value Digitizer</strong><small id="version"></small>
+  </div>
+  <div class="line actions">
+    <button id="language"></button>
+    <input type="file" accept=".json,application/json" id="restoreFile" hidden>
+    <button id="restore" data-text="load"></button>
+    <button id="save" data-text="save"></button>
+    <button id="download" class="primary" data-text="exportJob"></button>
+  </div>
+</header>
+<main>
+  <div class="top">
+    <div><div class="overline" data-text="station"></div><h1 id="filename"></h1></div>
+    <div class="line type">
+      <label for="mode" data-text="mode"></label>
+      <select id="mode">
+        <option value="points" data-text="points"></option><option value="interval" data-text="interval"></option>
+        <option value="curve" data-text="curve"></option><option value="scatter" data-text="scatter"></option>
+        <option value="bar" data-text="bar"></option>
+      </select>
+    </div>
+  </div>
+  <div class="work">
+    <section class="imageCard">
+      <div class="line tools">
+        <div class="line"><button data-text="undo" id="undo"></button><button data-text="redo" id="redo"></button>
+          <button data-text="marks" id="marks" aria-pressed="true"></button></div>
+        <div class="line"><button id="minus" class="square" data-hint="minus">−</button><output id="zoom">100%</output>
+          <button id="plus" class="square" data-hint="plus">+</button><button id="fit" data-text="fit"></button></div>
+      </div>
+      <div id="stage">
+        <canvas id="view" tabindex="0" data-hint="select"></canvas>
+      </div>
+      <div class="line readout"><output id="cursor"></output><span id="dimensions"></span></div>
+      <div class="checks">
+        <div><strong>X</strong><span id="xResult"></span></div>
+        <div><strong>Y</strong><span id="yResult"></span></div>
+      </div>
+    </section>
+    <aside>
+      <div class="line tabs">
+        <button data-tab="x"><span data-text="xTick"></span><b id="xCount">0</b></button>
+        <button data-tab="y"><span data-text="yTick"></span><b id="yCount">0</b></button>
+        <button data-tab="data"><span data-text="data"></span><b id="dataCount">0</b></button>
+      </div>
+      <div class="editor">
+        <p id="guide"></p>
+        <div class="pair" id="axis">
+          <label><span data-text="scale"></span><select id="scale"><option value="linear" data-text="linear"></option><option value="log" data-text="log"></option></select></label>
+          <label><span data-text="unit"></span><input type="text" autocomplete="off" id="unit"></label>
+        </div>
+        <div class="pair" id="geometry" hidden>
+          <label><span data-text="orientation"></span>
+            <select id="orientation"><option value="horizontal" data-text="horizontal"></option><option value="vertical" data-text="vertical"></option></select>
+          </label>
+          <label id="base"><span data-text="baseline"></span><input type="text" inputmode="decimal" id="baseline" value="0"></label>
+        </div>
+        <div id="ends" hidden class="line">
+          <button data-part="center" data-text="center"></button>
+          <button data-part="start" data-text="start"></button>
+          <button data-part="end" data-text="end"></button>
+        </div>
+        <div class="lensBox">
+          <canvas id="lens" width="117" height="117" aria-hidden="true"></canvas>
+          <div class="positions">
+            <label>X <input id="xp" type="number" min="0" step=".1" placeholder="px" autocomplete="off"></label>
+            <label>Y <input id="yp" type="number" min="0" step=".1" placeholder="px" autocomplete="off"></label>
+            <div class="sample line"><i id="chip"></i><output id="rgb">RGB</output></div>
+          </div>
+        </div>
+        <div class="line input"><label><span id="fieldTitle"></span><input id="entry" autocomplete="off"></label>
+          <button id="add" class="primary" data-text="add"></button>
+        </div>
+        <div class="line flags">
+          <label id="check"><input type="checkbox" id="held"><span data-text="holdOut"></span></label>
+          <button id="dismiss" data-text="cancel"></button>
+        </div>
+        <output id="info" aria-live="polite"></output>
+      </div>
+      <div id="records">
+        <div class="line listHead"><strong data-text="savedItems"></strong><small id="count"></small></div>
+        <div id="list"></div>
+      </div>
+    </aside>
+  </div>
+  <section class="line footer">
+    <div><strong data-text="next"></strong><p data-text="instructions"></p></div>
+    <code id="command"></code>
+  </section>
+</main>
+<div id="toast" hidden role="status"></div>
+<script>/*MATH*/</script>
+<script>/*MAIN*/</script>
+</body>
+</html>

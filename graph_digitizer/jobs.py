@@ -35,7 +35,7 @@ _AUTO = {
     "bar": extract_bar_chart,
 }
 CHART_TYPES = (*_AUTO, "points", "interval", "heatmap")
-_COMMON = {"calibration", "exclude_boxes", "metadata", "expected_count", "output_csv", "verify_image"}
+_COMMON = {"source_check", "calibration", "exclude_boxes", "metadata", "expected_count", "output_csv", "verify_image"}
 _TRACK = {"samples", "track_continuity", "x_values", "frame_inset"}
 _ERROR = {"error_bar_color", "error_bar_tolerance", "detect_error_bars"}
 _OPTIONS = {
@@ -192,6 +192,10 @@ def run_chart(
     names = _validate_options(config, kind)
     axis, diagnostics = calibrate_axes(config["calibration"])
     img = load_image_rgb(source)
+    if "source_check" in config:
+        from .picker import check_source
+
+        check_source(img, kind, config["source_check"])
     h, w = img.shape[:2]
     if original_image:
         save_image_rgb(img, original_image)
@@ -291,6 +295,8 @@ def run_chart(
         "output_csv": None,
         "verify_image": None,
     }
+    if "source_check" in config:
+        result["source_check"] = config["source_check"]
     if coverage:
         result["x_coverage"] = coverage
     if kind in {"interval", "points"}:

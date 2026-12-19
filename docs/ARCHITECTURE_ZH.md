@@ -19,6 +19,7 @@
 - `graph_digitizer/pdf_extract.py`：中英文图注发现、300–350 DPI 图区与子图裁切、原生与三线表 CSV 导出、矢量 PDF 坐标轴拟合（含 `x_scale`/`y_scale`/`bar_orientation` 输出）及柱状图/误差棒/贝塞尔与单色曲线/混合面板直提。
 - `graph_digitizer/extractors.py`：像素标尺图、4 倍放大镜、遮罩排除（`exclude_boxes`）、多曲线追踪、垂直/水平及描边柱状图与误差棒、置信带（`extract_curve_band`）、散点图、保留 `group`/`stat` 元数据的点读换算及复核图渲染。
 - `graph_digitizer/grid.py` 记录格子位置、行列名与缺失项。`matrix.py` 从 PDF 格子中读取可选文字。`heatmap.py` 根据用户标出的连续色标估读底色，保留无法确定单个数值的格子。
+- `graph_digitizer/picker.py` 将原图像素嵌入离线点选页。网页用 `review/picker-math.js` 预览坐标。提取时核对原图，并用 Python 重新计算刻度和读数。
 - `graph_digitizer/jobs.py` 让命令行和 MCP 共用同一套读图、校准、数量核对与输出步骤。
 - `graph_digitizer/intervals.py` 处理区间中心与端帽，区分缺失端点、正反轴和对数轴。
 - `graph_digitizer/review_page.py` 按 CSV 的行序计算图上坐标，将数据与本地 `review/` 下的页面、样式和交互代码一起写入离线复核页。
@@ -40,7 +41,7 @@
 | PDF 矢量直提 | `pdf_extract_vector_plot` | `pdf-vector` | `--page`、`--rect`、`--out-csv`、`--verify`、`--dpi`、`--json-out`；输出 `x_scale`/`y_scale`/`bar_orientation` |
 | PDF 格内文字 | `pdf_extract_vector_plot` | `pdf-vector --type matrix` | 按矩形识别格子，也可提供格子位置 |
 | 连续色标估读 | `extract_heatmap` | `extract --type heatmap` | [色标、格子和缺失值设置](../references/grid-jobs.md) |
-| 视觉标定辅助 | `chart_calibration_view` | `calib-view` | `--out`、`--grid-step`、`--roi`、`--json-out` |
+| 标定与点选 | `chart_calibration_view` | `calib-view` | `--out`、`--grid-step`、`--roi`、`--json-out` 和 [`--picker`](../references/offline-picker.md) |
 | 亚像素放大 | `chart_zoom_region` | `zoom` | `--box`、`--out`、`--scale`、`--grid-step`、`--json-out` |
 | 多图型光栅提取 | `extract_chart_series` | `extract --type curve\|bar\|scatter\|ribbon` | `--config`、`--out-csv`、`--verify`、`--json-out`；支持 `exclude_boxes`、`bar_mode`、`require_baseline_anchor` |
 | 视觉点读换算 | `digitize_agent_points` | `extract --type points` | `--config`、`--out-csv`、`--verify`、`--json-out`；保留 `group`/`stat` 标签并支持 `exclude_boxes` |

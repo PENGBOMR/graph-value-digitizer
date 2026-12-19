@@ -98,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_cal.add_argument("image", type=Path)
     p_cal.add_argument("--out", type=Path, required=True)
+    p_cal.add_argument("--picker", type=Path, help="Write a standalone offline point and tick editor (.html)")
     p_cal.add_argument("--grid-step", type=int, default=None)
     p_cal.add_argument("--roi", type=str, default=None)
     p_cal.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
@@ -160,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def _execute(args: argparse.Namespace) -> int:
     inputs = [getattr(args, k, None) for k in ("config", "image", "pdf", "manifest", "readings", "reference")]
-    outputs = [getattr(args, k, None) for k in ("out", "verify", "out_csv", "json_out", "html")]
+    outputs = [getattr(args, k, None) for k in ("out", "verify", "out_csv", "json_out", "html", "picker")]
     _distinct(inputs, outputs)
 
     if args.cmd == "pdf-inspect":
@@ -204,6 +205,7 @@ def _execute(args: argparse.Namespace) -> int:
             args.out,
             grid_step=args.grid_step,
             roi=_parse_float_list(args.roi) if args.roi else None,
+            picker_html=args.picker,
         )
     elif args.cmd == "zoom":
         result = crop_region_zoom(

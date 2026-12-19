@@ -1,57 +1,36 @@
-# Graph Value Digitizer 0.10
+# Graph Value Digitizer 0.11
 
 从论文 PDF 和二维图表提取数据，导出 CSV、JSON 和叠加在原图上的复核标记。支持中文、英文图注与表格、曲线、阴影带、散点、横竖柱图、误差棒、箱线图、森林图和热图。
 
 *Digitize scientific plots and PDF tables locally with calibrated coordinates, reproducible batch jobs and visual checks.*
 
-[安装](#快速安装) · [命令和工具](#命令和工具) · [单图配置](references/chart-jobs.md) · [PDF 矢量图](references/vector-jobs.md) · [热图配置](references/grid-jobs.md) · [源表核对](references/reference-checks.md) · [批量提取与复核](references/batch.md)
+[安装](#快速安装) · [交互点选](references/offline-picker.md) · [版本记录](docs/CHANGES_ZH.md) · [命令和工具](#命令和工具) · [单图配置](references/chart-jobs.md) · [PDF 矢量图](references/vector-jobs.md) · [热图配置](references/grid-jobs.md) · [源表核对](references/reference-checks.md) · [批量提取与复核](references/batch.md)
 
-## 0.10 的新功能
+## 在图上标刻度和数据
 
-用 `compare` 按组名和编号逐项核对读数与参考表。程序保留两边的原值和行号，分开列出超差、缺行、无法解析的读数及已确认的缺失项。每个变量单独设置单位和容差，分别报告平均绝对差与最大绝对差。不要把误差线长度与上端点直接比较。
+有 PDF 时先试原始矢量路径和可选文字。需要手动点选时，先用 `pdf-crop` 保存一个子图。已有图片可以直接执行下面的命令。
 
 ```bash
-graph-digitizer compare readings.csv reference.csv --config check.json --out-csv differences.csv --html comparison.html --json-out comparison.json
+graph-digitizer calib-view panel.png --out work/ruler.png --picker work/pick.html
 ```
 
-[配置示例](references/reference-checks.md)说明如何匹配站点和处理组、指定不同列名并核对热图。报告支持中文和英文。核对不会修改原读数。
+打开 `work/pick.html`，选择手动取点。在横轴和纵轴各点两个相距较远的刻度，输入数值。图上还有刻度时各留一个做独立核对。点击数据点，加入列表，再导出 `points.json`。把下载的配置放在原图目录，执行下面的命令。
 
-## 0.9 的新功能
+```bash
+graph-digitizer extract panel.png --type points --config points.json --out-csv work/data.csv --verify work/check.png --json-out work/result.json --strict
+```
 
-- 用 `pdf-vector --type matrix` 读取 PDF 热图中可选中的数字，保留行列名、列分组、百分号和星号。空格、真实的 0、低于检出限的写法分开处理。
-- 用 `extract --type heatmap` 按连续色标估读底色。格内数字和底色可能表示不同的量，例如均值和相对对照组的差值。请核对图注，分别保存两份结果。
-- 复核页可以按读数状态筛选格子，悬停查看内容，点击定位表格行。相同颜色对应多个刻度、接近边界又无法确认或颜色混杂时，数值留空。详见[热图示例](references/grid-jobs.md)。
+点选页支持线性轴、对数轴、反向轴、单侧区间和按系列取色。可以保存草稿，再次打开时导入。程序在换算前会核对图片内容和尺寸。请用原图提取，保留各次配置和叠加图。详见[点选说明](references/offline-picker.md)。
 
-## 0.8 的新功能
+## 按图形选择方法
 
-- 长批次中断后，向新目录重跑并加 `--reuse-from`。程序核对原图、设置、代码、依赖版本和上次的结果文件。只复用一致且完整的读数。未完成、已损坏或条件改变的子图会重新提取。
-- `verify-run` 检查文件是否变动和各图是否提全。加 `--manifest` 可以再比对源文件。核对文件不能代替对照原图检查数值。
-- 识别带深色描边的彩色柱时，程序检查顶边和两侧边线，按边线中心读数。灰色填充也会列在标定图的色板里。粗边框不应计作另一端误差线。
-- `extract` 和 `pdf-vector` 可加 `--strict`，提取不全时仍保留部分结果，同时返回退出码 1。JSON 配置不接受重复键和非有限数。
-
-## 0.7 的新功能
-
-批次目录内的 `review.html` 是中英文复核页。用浏览器打开，原图、标记图和数据表都从本机读取。点击数据行会标出原图位置，点击图上的标记也能找回对应行。可以按住空格暂看原图，放大后拖动查看细节。
-
-复核结论按子图保存。点击保存记录会下载 JSON，下一次从同一批次导入。只有标为已确认的子图才会进入合并 CSV。提取不全的子图不能确认，原始数据和复核图保留。移动或复制结果时，请保留整个批次目录。
-
-## 0.6 的新功能
-
-- 用 `pdf-vector --type box` 读取矩形箱线图，分别导出中位数、两个四分位数和可见的须端。不会把均值符号或离群点当成须端。
-- 用 `pdf-vector --type curve` 或 `--type ribbon` 按颜色挑出指定曲线或阴影带。只在能确认中心线时报告矢量带的中间值。
-- 曲线和阴影带支持 `x_values`，按用户指定的时间、浓度或深度读数。断线、遮挡或同色曲线交叠处的缺失位置会写入 `x_coverage`。
-- 如果 PDF 轴上只有两个正值，程序会查次刻度能否区分线性和对数间距。无法判断时，需用图中明确的比例尺单独校准。
-
-## 0.5 的新功能
-
-用 `pdf-vector --type scatter` 单独读取 PDF 的圆形、方形、三角形和菱形标记。拟合线与连接线不会混进点表。支持横纵两向误差线、按形状和颜色分组、排除图例和重复位置提示。共享坐标轴的子图可以按刻度校准后继续读原始矢量图形。详见[配置示例](references/vector-jobs.md)。
-
-## 0.4 的改进
-
-- **坐标轴**。每条轴可以用两个以上的刻度拟合，另留刻度独立核对。输出逐刻度的像素偏差，默认最大允许偏差为 2 像素。PDF 矢量图会检查常见的科学计数倍率、偏移量及两侧坐标轴。遇到冲突的双轴就停止自动换算。
-- **缺失读数**。曲线和阴影带默认保留断点，排除区内不补点。反向轴的误差上下限按数值排序。单侧区间只记录可见端。点读和区间模式还给出读数移动 1 像素的数值范围，方便判断应保留几位小数。
-- **批量处理**。同一份清单可以混合 PDF 矢量图、指定页面裁切图和图片。每个子图保存参数、来源、结果和复核图，离线网页集中显示缺图、漏组和数量不符的情况。单图失败后继续处理下一张。
-- **复核要求**。拟合优度不能判断刻度倍率、单位或图例是否读对。矢量路径也会有排版和坐标换算误差。生成复核图后仍需对照原图检查。
+| 要读什么 | 操作 |
+|---|---|
+| 曲线、柱形、误差棒或阴影带 | [单图设置](references/chart-jobs.md)。按需指定横坐标，检查断线处和端帽。 |
+| PDF 散点与拟合线、箱线图或共用坐标轴的子图 | [矢量图设置](references/vector-jobs.md)。明确选取标记中心、箱体或路径。 |
+| 热图 | [格内数字与底色](references/grid-jobs.md)。先确认两者分别代表什么。 |
+| 多张图、任务中断或人工复核 | [批量处理](references/batch.md)。用新目录接着提取，保留各图的来源和设置。 |
+| 已有数据表，要判断图中差多少 | [源表核对](references/reference-checks.md)。指定组名和单位，分别查看各指标的差异。 |
 
 ## 命令和工具
 
@@ -68,7 +47,7 @@ graph-digitizer compare readings.csv reference.csv --config check.json --out-csv
 | 矢量箱线图、指定曲线和阴影带 | `pdf_extract_vector_plot` | `pdf-vector --type box\|curve\|ribbon` | [按图形选取及指定横坐标](references/vector-jobs.md) |
 | 矢量散点与横纵误差线 | `pdf_extract_vector_plot` | `pdf-vector --type scatter` | 标记中心、端点、形状和图上位置 |
 | 现代矢量 PDF 曲线 / 柱状图+误差棒直提 | `pdf_extract_vector_plot` | `pdf-vector` | CSV（混合面板含 `element_type`）+ 线性/对数拟合 $R^2$ + `*_verify.png` |
-| 光栅图生成标定标尺与色板图 | `chart_calibration_view` | `calib-view` | 带像素坐标网格、自动轴框与 RGB 色板的参考图 |
+| 像素标尺、色板与交互点选 | `chart_calibration_view` | `calib-view` | 标定参考图。用 `--picker` 另存离线点选页。 |
 | 局部 4× 像素放大镜 | `chart_zoom_region` | `zoom` | 带原图绝对像素坐标的 4× 细网格放大图 |
 | 多曲线、柱状图+误差棒、散点图、置信阴影带 | `extract_chart_series` | `extract --type curve\|bar\|scatter\|ribbon` | 结构化 CSV/JSON + 含 `EXCL` 遮罩标记的 `*_verify.png` |
 | 任意像素点换算（箱线图/黑白重叠图） | `digitize_agent_points` | `extract --type points` | 保留 `group`/`stat` 标签的 CSV/JSON + 十字准星复核图 |
@@ -186,6 +165,9 @@ python -B tests/check_repo_hygiene.py
 
 # 回归测试套件
 python -B -m pytest -v
+
+# 在装有 Node.js 的环境里核对点选页的换算
+node tests/picker_math.cjs
 
 # CLI 入口检查
 graph-digitizer --help

@@ -5,7 +5,7 @@ description: >-
   Use for curves, bands, bars, error bars, scatter plots, box plots, forest plots, heatmaps, numeric grids,
   multi-panel digitization, CSV reference checks, JSON and review overlays.
   Supports English and Chinese captions. 论文图表提数、曲线数字化、柱状图与误差棒、
-  森林图、箱线图、置信带、散点提数、热图数字、色标估读、批量提取、源表核对、读数误差、Meta 分析图表读数、GetData、WebPlotDigitizer。
+  森林图、箱线图、置信带、散点提数、热图数字、色标估读、交互标定、手动取点、批量提取、源表核对、读数误差、Meta 分析图表读数、GetData、WebPlotDigitizer。
 ---
 
 # Graph Value Digitizer
@@ -49,6 +49,8 @@ graph-digitizer pdf-crop paper.pdf --page 3 --rect 0.08,0.10,0.49,0.52 --out wor
 graph-digitizer calib-view panel.png --out work/calib.png --json-out work/palette.json
 graph-digitizer zoom panel.png --box 40,420,140,520 --out work/origin.png --scale 4
 ```
+
+For interactive work, generate an [offline picker](references/offline-picker.md) with `calib-view panel.png --out work/ruler.png --picker work/pick.html`. It marks ticks, points, one- or two-sided intervals and series colors. Keep the exported `source_check` when running a job. Use the same original image. For unattended extraction, read the ruler and prepare a config directly.
 
 Open the ruler and any needed magnified areas (`chart_calibration_view`, `chart_zoom_region`). Use original-image pixel coordinates from the rulers. X increases rightward and Y downward. Keep labels and units with their series. Mask legends and annotations with `exclude_boxes`.
 

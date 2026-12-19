@@ -46,12 +46,23 @@ def prepare_calibration_view(
     output_path: str | Path,
     grid_step: int | None = None,
     roi: Sequence[float] | None = None,
+    *,
+    picker_html: str | Path | None = None,
 ) -> dict[str, Any]:
     """Render an annotated pixel-ruler image with auto-detected plot box and palette swatches.
 
     Designed for a native-vision agent to read exact pixel coordinates of tick marks,
     axis lines, and legend colors with ±1–2 px accuracy.
     """
+    paths = [Path(p).resolve() for p in (image_path,output_path,picker_html) if p is not None]
+    if len(set(paths)) != len(paths) or any(
+        p.exists() and q.exists() and p.samefile(q) for i,p in enumerate(paths) for q in paths[i+1:]
+    ):
+        raise ValueError("Image, calibration view and picker must be distinct files")
+    if picker_html is not None and Path(picker_html).suffix.lower() not in {".htm",".html"}:
+        raise ValueError("Use an .html extension for the offline picker")
+    if grid_step is not None and (type(grid_step) is not int or grid_step <= 0):
+        raise ValueError("grid_step must be a positive integer")
     img_rgb = load_image_rgb(image_path)
     height, width = img_rgb.shape[:2]
 
@@ -137,7 +148,13 @@ def prepare_calibration_view(
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out)
+    extra = {}
+    if picker_html is not None:
+        from .picker import write_picker
+
+        extra = write_picker(image_path, img_rgb, picker_html)
     return {
+        **extra,
         "image_path": str(Path(image_path).resolve()),
         "calibration_view_path": str(out.resolve()),
         "width": width,
