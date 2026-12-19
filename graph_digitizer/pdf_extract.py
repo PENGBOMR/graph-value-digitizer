@@ -3,9 +3,7 @@
 Enables an agent to start directly from a scientific article PDF:
 1. Discover figures, figure captions, vector graphics, and embedded tables.
 2. Render high-DPI panel crops + pixel-ruler calibration views for native agent vision.
-3. Extract exact numeric data directly from vector PDF plots (matplotlib, ggplot2, Origin,
-   Illustrator) when vector paths and tick labels are present, with automatic R^2 >= 0.995
-   axis-calibration verification.
+3. Estimate data from PDF paths and tick labels with per-axis calibration diagnostics.
 """
 
 from __future__ import annotations
@@ -20,8 +18,8 @@ from typing import Any, Sequence
 import numpy as np
 import pymupdf
 
-from .core import AxisCalibration, load_image_rgb, write_records_csv
-from .extractors import prepare_calibration_view, render_verification_overlay
+from .core import AxisCalibration, write_records_csv
+from .extractors import _record_error_endpoints, prepare_calibration_view, render_verification_overlay
 
 try:
     import pdfplumber
@@ -99,7 +97,7 @@ _POW10_SUP_RE = re.compile(
     r"(?P<sign>[+\-]?)10(?P<sup>[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+)$"
 )
 _BASE10_SPAN_RE = re.compile(
-    r"^(?:[+\-]?(?:\d+(?:\.\d+)?|\.\d+)\s*[×xX\*·•]\s*)?[+\-]?10$"
+    r"^(?:(?:[+\-]?(?:\d+(?:\.\d+)?|\.\d+))?\s*[×xX\*·•]\s*)?[+\-]?10$"
 )
 
 
@@ -124,6 +122,8 @@ def _parse_number(token: str) -> float | None:
         exp_str = m_sup.group("sup").translate(_SUPERSCRIPT_MAP)
         if not re.fullmatch(r"[+\-]?\d+", exp_str):
             return None
+        if len(exp_str) > 4:
+            return None
         exp = int(exp_str)
         if abs(exp) > 100:
             return None
@@ -137,6 +137,8 @@ def _parse_number(token: str) -> float | None:
     if m_caret:
         exp_str = m_caret.group("eb") or m_caret.group("ep") or m_caret.group("e")
         if exp_str is None:
+            return None
+        if len(exp_str) > 4:
             return None
         exp = int(exp_str)
         if abs(exp) > 100:
@@ -554,19 +556,31 @@ def _fit_linear_axis(pairs: list[tuple[float, float]]) -> tuple[float, float, fl
     def _lsq(pts: list[tuple[float, float]]) -> tuple[float, float, float]:
         xs = np.asarray([p[0] for p in pts], dtype=np.float64)
         ys = np.asarray([p[1] for p in pts], dtype=np.float64)
-        if np.ptp(xs) < 1e-6 or np.ptp(ys) < 1e-12:
-            return 0.0, float(np.mean(ys)), 0.0
+        # A fixed absolute range cutoff rejects valid concentrations such as 1e-18.
+        if np.ptp(xs) < 1e-6 or np.max(ys) == np.min(ys):
+            return 0.0, float(ys[0]), 0.0
+        magnitude = float(np.max(np.abs(ys)))
+        ys /= magnitude
         slope, intercept = np.polyfit(xs, ys, 1)
         pred = slope * xs + intercept
         ss_res = float(np.sum((ys - pred) ** 2))
         ss_tot = float(np.sum((ys - np.mean(ys)) ** 2))
         r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
-        return float(slope), float(intercept), r2
+        slope, intercept = float(slope) * magnitude, float(intercept) * magnitude
+        if not slope or not math.isfinite(slope) or not math.isfinite(intercept):
+            return 0.0, 0.0, 0.0
+        return slope, intercept, r2
 
     slope, intercept, r2 = _lsq(uniq)
     # Never drop down to 2 points (any 2 points trivially have R^2 = 1.0, which would mask log axes)
     if r2 >= 0.995 or len(uniq) <= 3:
         return (slope, intercept, r2, len(uniq))
+
+    # A monotone sequence with a jump can indicate a broken axis. Do not
+    # silently discard the end of such a series to obtain an excellent fit.
+    gaps = np.diff([v for _, v in uniq])
+    if np.all(gaps > 0) or np.all(gaps < 0):
+        return slope, intercept, r2, len(uniq)
 
     # Try dropping a single stray numeric label (e.g., panel number or annotation), keeping >= 3 points
     best: tuple[float, float, float, int] = (slope, intercept, r2, len(uniq))
@@ -599,7 +613,7 @@ def _dedup_axis_ticks(pairs: list[tuple[float, float, float]]) -> list[tuple[flo
 def _fit_axis_auto(
     pairs: list[tuple[float, float, float]] | list[tuple[float, float]],
 ) -> tuple[float, float, float, int, str] | None:
-    """Fit linear tick regression; fall back to log10 regression when positive ticks are logarithmic.
+    """Compare linear and log10 fits on the same labels, including narrow ranges.
 
     Returns ``(slope, intercept, r2, n_used, scale)`` where ``scale`` is ``"linear"`` or ``"log"``.
     """
@@ -613,19 +627,151 @@ def _fit_axis_auto(
         return None
 
     lin = _fit_linear_axis(uniq)
-    if lin is not None and lin[2] >= 0.995 and lin[3] == len(uniq):
-        return (lin[0], lin[1], lin[2], lin[3], "linear")
-
-    # Test log10 scale on strictly positive ticks (requires >= 3 ticks to verify log spacing)
-    pos_log = [(c, math.log10(v)) for c, v in uniq if v > 0.0]
-    log_fit = _fit_linear_axis(pos_log) if len(pos_log) >= 3 else None
-    if log_fit is not None and log_fit[2] >= 0.995 and log_fit[3] >= 3:
-        if lin is None or lin[2] < 0.995 or log_fit[3] > lin[3]:
-            return (log_fit[0], log_fit[1], log_fit[2], log_fit[3], "log")
+    # A zero or negative tick contradicts a log scale, even when all the
+    # remaining labels fit a geometric progression.
+    if len(uniq) >= 3 and all(v > 0.0 for _, v in uniq):
+        log_fit = _fit_linear_axis([(c, math.log10(v)) for c, v in uniq])
+        if log_fit is not None and log_fit[2] >= 0.995 and (
+            lin is None or lin[2] < 0.995 or log_fit[3] > lin[3]
+            or (log_fit[3] == lin[3] and log_fit[2] > lin[2] + 1e-10)
+        ):
+            return (*log_fit, "log")
 
     if lin is not None:
         return (lin[0], lin[1], lin[2], lin[3], "linear")
     return None
+
+
+_Tick = tuple[float, float, float]
+_Fit = tuple[float, float, float, int, str]
+
+
+def _tick_marks(
+    drawings: Sequence[dict[str, Any]], left: float, top: float, right: float, bottom: float,
+) -> dict[str, list[tuple[float, float]]]:
+    """Collect short outward strokes at each spine, in (position, length) PDF points."""
+    marks: dict[str, list[tuple[float, float]]] = {s: [] for s in ("left", "right", "bottom", "top")}
+    for drawing in drawings:
+        if drawing.get("color") is None:
+            continue
+        for item in drawing["items"]:
+            if item[0] != "l":
+                continue
+            p, q = item[1:3]
+            x0, x1 = sorted((p.x, q.x))
+            y0, y1 = sorted((p.y, q.y))
+            if y1 - y0 < 0.2 and 1.0 <= x1 - x0 <= 12:
+                if abs(x1 - left) < 0.5:
+                    marks["left"].append((y0, x1 - x0))
+                if abs(x0 - right) < 0.5:
+                    marks["right"].append((y0, x1 - x0))
+            if x1 - x0 < 0.2 and 1.0 <= y1 - y0 <= 12:
+                if abs(y0 - bottom) < 0.5:
+                    marks["bottom"].append((x0, y1 - y0))
+                if abs(y1 - top) < 0.5:
+                    marks["top"].append((x0, y1 - y0))
+    return marks
+
+
+def _match_marks(labels: list[_Tick], marks: list[tuple[float, float]]) -> list[_Tick]:
+    """Use the stroke instead of the glyph center when the match is unambiguous."""
+    if not marks:
+        return labels
+    longest = max(length for _, length in marks)
+    major = {c for c, length in marks if length >= longest - 0.25}
+    aligned = []
+    for c in sorted(major):
+        close = [(abs(pos - c), d, v) for pos, v, d in labels if abs(pos - c) <= 2.0]
+        if close:
+            _, dist, val = min(close)
+            aligned.append((c, val, dist))
+    # For mixed major/minor ticks prefer a fully labelled major row. Minor
+    # mathematical labels are often split into mantissa/exponent fragments.
+    if len(aligned) >= 3 and len(aligned) == len(major) and len(major) < len(marks):
+        return aligned
+    return aligned if len(aligned) == len(labels) else labels
+
+
+def _resolve_axis(
+    sides: dict[str, list[_Tick]],
+    marks: dict[str, list[tuple[float, float]]],
+    transforms: dict[str, tuple[float, float]],
+    extent: tuple[float, float],
+    warnings: list[str],
+) -> tuple[_Fit | None, dict[str, Any], str | None]:
+    """Choose a side, record the labels and residuals, and reject conflicting axes."""
+    fits: list[tuple[str, _Fit]] = []
+    matched = {side: _match_marks(ticks, marks[side]) for side, ticks in sides.items()}
+    for side, ticks in matched.items():
+        multiplier, offset = transforms.get(side, (1.0, 0.0))
+        actual = [(c, v * multiplier + offset, dist) for c, v, dist in ticks]
+        if any(not math.isfinite(v) for _, v, _ in actual):
+            return None, {"side": side}, f"Non-finite tick value on the {side} axis."
+        fit = _fit_axis_auto(actual)
+        if fit is not None and fit[2] >= 0.995:
+            fits.append((side, fit))
+    if not fits:
+        return None, {
+            "side": None,
+            "ticks_used": 0,
+            "candidate_counts": {side: len(ticks) for side, ticks in sides.items()},
+        }, None
+
+    # Prefer a fit supported by more labels. A two-tick R² of 1 carries
+    # less information than a many-tick fit with slight PDF rounding.
+    fits.sort(key=lambda pair: pair[1][3], reverse=True)
+    side, fit = fits[0]
+    multiplier, offset = transforms.get(side, (1.0, 0.0))
+    slope, intercept, r2, n, scale = fit
+    ticks = []
+    for coord, label in _dedup_axis_ticks(matched[side]):
+        value = label * multiplier + offset
+        transformed = math.log10(value) if scale == "log" else value
+        residual = (transformed - intercept) / slope - coord
+        ticks.append({
+            "position_pt": coord, "label_value": label, "value": value,
+            "residual_pt": residual, "used": True,
+        })
+    if n < len(ticks):
+        max(ticks, key=lambda row: abs(row["residual_pt"]))["used"] = False
+        warnings.append(f"An inconsistent {side} tick was omitted. Check the labels and any axis break.")
+    if n == 2:
+        warnings.append(f"Only two {side} ticks. The linear scale is assumed and R² cannot validate it.")
+    info = {
+        "side": side, "scale": scale, "multiplier": multiplier, "offset": offset,
+        "position_source": "tick_marks" if matched[side] is not sides[side] else "text_centers",
+        "ticks_used": n, "r2": r2, "ticks": ticks,
+        "max_residual_pt": max(abs(t["residual_pt"]) for t in ticks if t["used"]),
+    }
+    if len(fits) > 1:
+        other, (m, b, other_r2, other_n, other_scale) = fits[1]
+        # Assess disagreement in PDF points, independent of data units.
+        if scale != other_scale or any(
+            abs((m * c + b - intercept) / slope - c) > 2.0 for c in extent
+        ):
+            info["conflicting_axis"] = {
+                "side": other, "scale": other_scale, "r2": other_r2, "ticks_used": other_n,
+                "multiplier": transforms.get(other, (1.0, 0.0))[0],
+                "offset": transforms.get(other, (1.0, 0.0))[1],
+                "labels": _dedup_axis_ticks(sides[other]),
+            }
+            return None, info, (
+                f"Conflicting numeric axes on the {side} and {other}. "
+                "Calibrate each series separately against its own axis."
+            )
+    # Guard exponentiation and downstream coordinate conversion outside the
+    # tick range, particularly when a tight crop leaves only a few labels.
+    try:
+        limits = [slope * c + intercept for c in extent]
+        if scale == "log":
+            limits = [10.0 ** v for v in limits]
+        if not all(math.isfinite(v) for v in limits) or limits[0] == limits[1] or (
+            scale == "log" and min(limits) <= 0
+        ):
+            raise OverflowError
+    except OverflowError:
+        return None, info, f"Invalid data limits on the {side} axis. Check the crop and tick labels."
+    return fit, info, None
 
 
 def _rgb_tuple_255(color_float: Sequence[float] | None) -> tuple[int, int, int] | None:
@@ -837,7 +983,9 @@ def _extract_axis_tokens(
                 sx0, sy0, sx1, sy1 = [float(v) for v in span["bbox"]]
                 ssize = float(span.get("size", 10.0))
                 parts = stext.split()
-                if len(parts) <= 1:
+                # Keep a mantissa, multiplication sign and base together so
+                # the superscript below is attached to the correct number.
+                if len(parts) <= 1 or _BASE10_SPAN_RE.fullmatch(stext.translate(_SIGN_MAP)):
                     tokens.append(
                         {
                             "x0": sx0,
@@ -975,7 +1123,67 @@ def _extract_axis_tokens(
                 used_dash[d_i] = True
                 break
 
-    return merged_tokens
+    # A PDF font switch for the minus sign often splits 1e−9 into two
+    # adjacent text spans. Never treat the trailing exponent as a tick.
+    consumed: set[int] = set()
+    for tok in merged_tokens:
+        if not re.fullmatch(r"[+\-]?(?:\d+(?:\.\d+)?|\.\d+)[eE]", tok["text"].translate(_SIGN_MAP)):
+            continue
+        for i, cand in enumerate(merged_tokens):
+            if i in consumed or not (-1.0 <= cand["x0"] - tok["x1"] <= 3.0):
+                continue
+            if abs(cand["cy_ref"] - tok["cy_ref"]) > 1.0:
+                continue
+            exp = cand["text"].translate(_SIGN_MAP)
+            if re.fullmatch(r"[+\-]?\d+", exp):
+                tok.update(text=tok["text"] + exp, x1=cand["x1"])
+                consumed.add(i)
+                break
+    return [tok for i, tok in enumerate(merged_tokens) if i not in consumed]
+
+
+def _axis_annotations(
+    tokens: list[dict[str, Any]], left: float, top: float, right: float, bottom: float,
+) -> tuple[list[dict[str, Any]], dict[str, tuple[float, float]], str | None]:
+    """Recognize separate scientific multipliers and offsets in the plot margins.
+
+    Matplotlib puts a Y annotation just above its spine and an X annotation
+    beyond the row of labels, flush with the right edge. Treat opposite sides
+    separately because identical printed ticks can have different units.
+    """
+    transforms: dict[str, tuple[float, float]] = {}
+    labels = []
+    for tok in tokens:
+        text = tok["text"].translate(_SIGN_MAP).replace(" ", "")
+        at_right = abs(tok["x1"] - right) <= 2
+        if abs(tok["x0"] - left) <= 2 and top - 8 <= tok["y1"] <= top + 3:
+            side = "left"
+        elif at_right and top - 8 <= tok["y1"] <= top + 3:
+            side = "right"
+        elif at_right and 1.4 * tok["size"] <= tok["cy_ref"] - bottom <= 45:
+            side = "bottom"
+        elif at_right and 1.4 * tok["size"] <= top - tok["cy_ref"] <= 45:
+            side = "top"
+        else:
+            labels.append(tok)
+            continue
+        if not re.match(
+            r"^(?:1[eE]|[+\-]\d+(?:\.\d+)?(?:[eE]|[×xX·]10|\^|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺])|[×xX·]10)", text
+        ):
+            labels.append(tok)
+            continue
+        number = _parse_number(text.lstrip("×xX·"))
+        # In mathtext a combined multiplier and offset may be separate spans.
+        # Do not apply just half the expression.
+        adjacent = any(
+            other is not tok and abs(other["cy_ref"] - tok["cy_ref"]) <= 2
+            and min(abs(tok["x1"] - other["x0"]), abs(other["x1"] - tok["x0"])) <= 3
+            for other in tokens
+        )
+        if adjacent or number is None or number == 0 or side in transforms or text in {"×10", "x10", "X10", "·10"}:
+            return [], {}, f"Ambiguous {side} axis annotation {text!r}. Check the multiplier or offset."
+        transforms[side] = (1.0, number) if text.startswith(("+", "-")) else (number, 0.0)
+    return labels, transforms, None
 
 
 def _group_category_labels(
@@ -1032,13 +1240,14 @@ def extract_pdf_vector_plot(
     verify_image: str | Path | None = None,
     dpi: int = 250,
 ) -> dict[str, Any]:
-    """Extract publication-grade curve and bar+error-bar data directly from a vector PDF plot.
+    """Estimate curve and bar+error-bar data directly from a vector PDF plot.
 
     Uses PDF vector geometry + embedded tick-label text to calibrate linear or log10 axes
-    automatically (requires tick regression R^2 >= 0.995) and reads exact vector vertices
+    automatically (requires tick regression R^2 >= 0.995) and reads vector vertices
     (including cubic Beziers and monochrome curves) and vertical/horizontal bar heights
     (colored, grayscale, black, white, or outlined) with single/compound/colored error bars.
-    Falls back cleanly with ``success=False`` on raster/scanned PDFs.
+    Returns success=False for unresolved axes, incompatible scales or raster/scanned PDFs.
+    Inspect axis_diagnostics and the source figure before reporting the numbers.
     """
     src = Path(pdf_path)
     if not src.is_file():
@@ -1229,6 +1438,9 @@ def extract_pdf_vector_plot(
 
         # 2. Extract numeric & category tick labels (supports 10^n, superscripts, %, commas, vector minus signs)
         tokens = _extract_axis_tokens(page, region, drawings, ax_left, ax_top, ax_right, ax_bottom)
+        tokens, transforms, annotation_error = _axis_annotations(tokens, ax_left, ax_top, ax_right, ax_bottom)
+        if annotation_error:
+            return {"success": False, "is_vector": True, "reason": annotation_error}
         x_tick_bottom: list[tuple[float, float, float]] = []
         x_tick_top: list[tuple[float, float, float]] = []
         y_tick_left: list[tuple[float, float, float]] = []
@@ -1287,25 +1499,45 @@ def extract_pdf_vector_plot(
         y_cat_filtered = [it for it in y_cat_raw if it[2] <= ax_left + 3.0]
         y_cat_labels = _group_category_labels(y_cat_filtered, axis="y")
 
-        y_fit = _fit_axis_auto(y_tick_left)
-        if y_fit is None or y_fit[2] < 0.995:
-            y_fit_r = _fit_axis_auto(y_tick_right)
-            if y_fit_r is not None and y_fit_r[2] >= 0.995:
-                y_fit = y_fit_r
-
-        x_fit = _fit_axis_auto(x_tick_bottom)
-        if x_fit is None or x_fit[2] < 0.995:
-            x_fit_t = _fit_axis_auto(x_tick_top)
-            if x_fit_t is not None and x_fit_t[2] >= 0.995:
-                x_fit = x_fit_t
-
-        y_is_numeric = y_fit is not None and y_fit[2] >= 0.995
-        x_is_numeric = x_fit is not None and x_fit[2] >= 0.995
+        warnings: list[str] = []
+        # A parenthesized multiplier within an axis title is a unit convention.
+        # Keep printed coordinates and flag it separately from formatter offsets.
+        for tok in tokens:
+            note = tok["text"].translate(_SIGN_MAP).replace(" ", "")
+            if not re.search(r"[(（\[]((?:1[eE][+-]?\d+)|(?:[×xX·]?10(?:\^[+-]?\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+)))[)）\]]", note):
+                continue
+            cx, cy = (tok["x0"] + tok["x1"]) / 2, tok["cy_ref"]
+            if ax_left <= cx <= ax_right and (0 < cy - ax_bottom < 50 or 0 < ax_top - cy < 50):
+                label_axis = "X"
+            elif ax_top <= cy <= ax_bottom and (0 < ax_left - cx < 60 or 0 < cx - ax_right < 60):
+                label_axis = "Y"
+            else:
+                continue
+            warnings.append(f"{label_axis} title contains {note}. Its unit factor was not applied. "
+                            "Verify the units before converting values.")
+        marks = _tick_marks(drawings, ax_left, ax_top, ax_right, ax_bottom)
+        y_fit, y_info, y_error = _resolve_axis(
+            {"left": y_tick_left, "right": y_tick_right}, marks,
+            transforms, (ax_top, ax_bottom), warnings,
+        )
+        x_fit, x_info, x_error = _resolve_axis(
+            {"bottom": x_tick_bottom, "top": x_tick_top}, marks,
+            transforms, (ax_left, ax_right), warnings,
+        )
+        diagnostics = {"x": x_info, "y": y_info, "warnings": warnings}
+        if x_error or y_error:
+            return {
+                "success": False, "is_vector": True, "axis_diagnostics": diagnostics,
+                "reason": " ".join(e for e in (x_error, y_error) if e),
+            }
+        y_is_numeric = y_fit is not None
+        x_is_numeric = x_fit is not None
 
         if not y_is_numeric and not x_is_numeric:
             return {
                 "success": False,
                 "is_vector": True,
+                "axis_diagnostics": diagnostics,
                 "reason": (
                     f"Vector tick fit insufficient on both axes "
                     f"(y_ticks={len(y_tick_left)}, y_fit={y_fit}; x_ticks={len(x_tick_bottom)}, x_fit={x_fit}); "
@@ -1886,6 +2118,18 @@ def extract_pdf_vector_plot(
                     }
                 )
 
+        # The [0, 1] span on a categorical bar axis is only for drawing the
+        # overlay. Never export a curve with those placeholder coordinates.
+        if raw_curve_chains and not (x_is_numeric and y_is_numeric):
+            message = "Curves require both numeric axes. Calibrate the missing axis before extracting."
+            if not vec_bars:
+                return {
+                    "success": False, "is_vector": True, "axis_diagnostics": diagnostics,
+                    "reason": message,
+                }
+            warnings.append("Curve candidates omitted. " + message)
+            raw_curve_chains = []
+
         # Assign series names to curves: keep bare `#rrggbb` when only one chain has that style,
         # distinguish solid vs dashed, and number distinct chains (`#000000_1`, `#000000_2`, ...)
         # when multiple monochrome/same-color curves coexist in one panel.
@@ -1932,70 +2176,33 @@ def extract_pdf_vector_plot(
                 b["series"] = f"series_{color_order.index(b['color_hex']) + 1}_{b['color_hex']}"
                 rr_x0, rr_y0, rr_x1, rr_y1 = b["rect_pts"]
 
-                if bar_orientation == "horizontal":
-                    bar_h = rr_y1 - rr_y0
-                    tol_y = min(5.0, max(2.0, bar_h * 0.30))
-                    is_rightward = abs(b["tip_x_pt"] - rr_x1) <= 0.5
-                    matched_err = [
-                        e
-                        for e in vec_h_err_lines
-                        if abs(e[0] - b["y_pt"]) <= tol_y
-                        and e[1] <= b["tip_x_pt"] + 3.5
-                        and e[2] >= b["tip_x_pt"] - 3.5
-                        and ((is_rightward and e[2] > rr_x1 + 0.3) or ((not is_rightward) and e[1] < rr_x0 - 0.3))
-                    ]
-                    if matched_err:
-                        e_left = min(e[1] for e in matched_err)
-                        e_right = max(e[2] for e in matched_err)
-                        val_l, _ = pts_calib.pixel_to_data(e_left, b["y_pt"])
-                        val_r, _ = pts_calib.pixel_to_data(e_right, b["y_pt"])
-                        el, eh = min(float(val_l), float(val_r)), max(float(val_l), float(val_r))
-                        b["err_high"] = eh
-                        b["err_low"] = el
-                        b["err_plus"] = float(eh - b["value"])
-                        b["err_minus"] = float(b["value"] - el)
-                        b["err_left_pt"] = e_left
-                        b["err_right_pt"] = e_right
-                    if y_cat_labels:
-                        nearest_lbl = min(y_cat_labels, key=lambda c: abs(c[0] - b["y_pt"]))
-                        b["category"] = nearest_lbl[1]
-                    else:
-                        b["category"] = f"bar_{idx + 1}"
-                else:
-                    bar_w = rr_x1 - rr_x0
-                    tol_x = min(5.0, max(2.0, bar_w * 0.30))
-                    is_upward = abs(b["tip_y_pt"] - rr_y0) <= 0.5
-                    matched_err = [
-                        e
-                        for e in vec_v_err_lines
-                        if abs(e[0] - b["x_pt"]) <= tol_x
-                        and e[1] <= b["tip_y_pt"] + 3.5
-                        and e[2] >= b["tip_y_pt"] - 3.5
-                        and ((is_upward and e[1] < rr_y0 - 0.3) or ((not is_upward) and e[2] > rr_y1 + 0.3))
-                    ]
-                    if matched_err:
-                        e_top = min(e[1] for e in matched_err)
-                        e_bot = max(e[2] for e in matched_err)
-                        _, val_t = pts_calib.pixel_to_data(b["x_pt"], e_top)
-                        _, val_b = pts_calib.pixel_to_data(b["x_pt"], e_bot)
-                        el, eh = min(float(val_t), float(val_b)), max(float(val_t), float(val_b))
-                        b["err_high"] = eh
-                        b["err_low"] = el
-                        b["err_plus"] = float(eh - b["value"])
-                        b["err_minus"] = float(b["value"] - el)
-                        b["err_top_pt"] = e_top
-                        b["err_bot_pt"] = e_bot
-                    if x_cat_labels:
-                        nearest_lbl = min(x_cat_labels, key=lambda c: abs(c[0] - b["x_pt"]))
-                        b["category"] = nearest_lbl[1]
-                    else:
-                        b["category"] = f"bar_{idx + 1}"
+                horizontal = bar_orientation == "horizontal"
+                center = b["y_pt"] if horizontal else b["x_pt"]
+                tip = b["tip_x_pt"] if horizontal else b["tip_y_pt"]
+                thickness = rr_y1 - rr_y0 if horizontal else rr_x1 - rr_x0
+                tolerance = min(5.0, max(2.0, thickness * 0.30))
+                lines = vec_h_err_lines if horizontal else vec_v_err_lines
+                # A stem can extend into the bar, away from it or both.
+                # Never turn its anchor at the tip into a zero-length error.
+                matched = [
+                    (start, end) for position, start, end in lines
+                    if abs(position - center) <= tolerance and start <= tip + 0.3 and end >= tip - 0.3
+                ]
+                if matched:
+                    first = min(start for start, _ in matched)
+                    last = max(end for _, end in matched)
+                    endpoints = (first if first < tip - 0.3 else None, last if last > tip + 0.3 else None)
+                    # Here the calibration's pixel coordinates are PDF points.
+                    _record_error_endpoints(b, pts_calib, center, endpoints, horizontal=horizontal)
+                labels = y_cat_labels if horizontal else x_cat_labels
+                b["category"] = min(labels, key=lambda c: abs(c[0] - center))[1] if labels else f"bar_{idx + 1}"
 
         if not vec_bars and not vec_curves:
             return {
                 "success": False,
                 "is_vector": True,
                 "reason": "Axes were calibrated from vector ticks, but no vector curves or bars matched; use raster extract_chart_series.",
+                "axis_diagnostics": diagnostics,
                 "y_fit_r2": round(y_r2, 6) if y_r2 is not None else None,
                 "x_fit_r2": round(x_r2, 6) if x_r2 is not None else None,
                 "x_scale": x_scale,
@@ -2005,13 +2212,12 @@ def extract_pdf_vector_plot(
         # Optional visual verification overlay rendered on the exact cropped PDF region
         verify_path_str: str | None = None
         if verify_image is not None:
-            scale = float(dpi) / 72.0
-            pix = page.get_pixmap(clip=region, dpi=int(dpi), alpha=False)
-            tmp_png = Path(verify_image).with_name(f"{Path(verify_image).stem}_raw.png")
-            tmp_png.parent.mkdir(parents=True, exist_ok=True)
-            pix.save(tmp_png)
-            img_rgb = load_image_rgb(tmp_png)
-            tmp_png.unlink(missing_ok=True)
+            scale = int(dpi) / 72.0
+            pix = page.get_pixmap(clip=region, dpi=int(dpi), colorspace=pymupdf.csRGB, alpha=False)
+            # Render directly in memory. A sibling named *_raw.png may be the user's original.
+            img_rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
+            # PyMuPDF rounds the clip outward to integer pixels.
+            region = pymupdf.Rect(pix.x / scale, pix.y / scale, region.x1, region.y1)
             px_calib = AxisCalibration(
                 x_pixel_min=(ax_left - region.x0) * scale,
                 x_pixel_max=(ax_right - region.x0) * scale,
@@ -2039,9 +2245,6 @@ def extract_pdf_vector_plot(
                         "y": b["y"],
                         "value": b["value"],
                     }
-                    if "err_left_pt" in b:
-                        entry["err_left_pixel"] = (b["err_left_pt"] - region.x0) * scale
-                        entry["err_right_pixel"] = (b["err_right_pt"] - region.x0) * scale
                 else:
                     entry = {
                         "bar_box": box_px,
@@ -2049,9 +2252,11 @@ def extract_pdf_vector_plot(
                         "x": b["x"],
                         "value": b["value"],
                     }
-                    if "err_top_pt" in b:
-                        entry["err_top_pixel"] = (b["err_top_pt"] - region.y0) * scale
-                        entry["err_bottom_pixel"] = (b["err_bot_pt"] - region.y0) * scale
+                for side in ("left", "right", "top", "bottom"):
+                    key = f"err_{side}_pixel"
+                    if key in b:
+                        origin = region.x0 if side in ("left", "right") else region.y0
+                        entry[key] = (b[key] - origin) * scale
                 bars_for_overlay.append(entry)
 
             vpath = render_verification_overlay(
@@ -2120,6 +2325,7 @@ def extract_pdf_vector_plot(
             "is_vector": True,
             "pdf_path": str(src.resolve()),
             "page": int(page_number),
+            "axis_diagnostics": diagnostics,
             "y_fit_r2": round(y_r2, 6) if y_r2 is not None else None,
             "y_ticks_used": y_n,
             "x_fit_r2": round(x_r2, 6) if x_r2 is not None else None,

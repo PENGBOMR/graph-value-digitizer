@@ -1,6 +1,6 @@
 """Deterministic image-to-data extraction primitives.
 
-Supports both explicit 4-corner plot-box calibration and arbitrary 2-tick-per-axis
+Supports both explicit 4-corner plot-box calibration and multi-tick
 calibration (like GetData Graph Digitizer / WebPlotDigitizer), linear and log
 scales, perceptual CIE Lab or RGB color matching, automatic plot-box detection,
 and dominant curve/bar palette discovery.
@@ -26,6 +26,11 @@ def load_image_rgb(image_path: str | Path) -> np.ndarray:
     if not path.is_file():
         raise FileNotFoundError(f"Image not found: {path}")
     with Image.open(path) as image:
+        # Transparent canvas pixels often contain black RGB; avoid detecting a
+        # solid black plot or a line that is actually fully transparent.
+        if "A" in image.getbands() or "transparency" in image.info:
+            background = Image.new("RGBA", image.size, "white")
+            image = Image.alpha_composite(background, image.convert("RGBA"))
         return np.asarray(image.convert("RGB"), dtype=np.uint8).copy()
 
 
@@ -33,7 +38,7 @@ def save_image_rgb(image_rgb: np.ndarray, output_path: str | Path) -> Path:
     """Save an RGB uint8 numpy array to disk."""
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(np.asarray(image_rgb, dtype=np.uint8), mode="RGB").save(path)
+    Image.fromarray(np.asarray(image_rgb, dtype=np.uint8)).save(path)
     return path
 
 
@@ -59,6 +64,11 @@ class AxisCalibration:
     y_scale: str = "linear"
 
     def __post_init__(self) -> None:
+        limits = self.plot_box() + [self.x_data_min, self.x_data_max, self.y_data_min, self.y_data_max]
+        if not all(math.isfinite(v) for v in limits):
+            raise ValueError("Calibration pixels and data limits must be finite")
+        if self.x_data_min == self.x_data_max or self.y_data_min == self.y_data_max:
+            raise ValueError("Each axis needs two distinct data limits")
         if self.x_pixel_max <= self.x_pixel_min:
             raise ValueError("x_pixel_max must be greater than x_pixel_min")
         if self.y_pixel_bottom <= self.y_pixel_top:
@@ -143,34 +153,107 @@ class AxisCalibration:
 
     @classmethod
     def from_dict(cls, values: dict[str, Any]) -> "AxisCalibration":
-        """Create calibration from either standard 4-edge dict or ``x_ticks``/``y_ticks`` pairs."""
-        if "x_ticks" in values and "y_ticks" in values:
-            xt = values["x_ticks"]
-            yt = values["y_ticks"]
-            if len(xt) != 2 or len(yt) != 2:
-                raise ValueError("x_ticks and y_ticks must each contain two [pixel, value] pairs")
-            return cls.from_tick_points(
-                (float(xt[0][0]), float(xt[0][1])),
-                (float(xt[1][0]), float(xt[1][1])),
-                (float(yt[0][0]), float(yt[0][1])),
-                (float(yt[1][0]), float(yt[1][1])),
-                x_scale=str(values.get("x_scale", "linear")),
-                y_scale=str(values.get("y_scale", "linear")),
-            )
-        allowed = {
-            "x_pixel_min",
-            "x_pixel_max",
-            "y_pixel_top",
-            "y_pixel_bottom",
-            "x_data_min",
-            "x_data_max",
-            "y_data_min",
-            "y_data_max",
-            "x_scale",
-            "y_scale",
+        """Create a mapping from explicit limits or two or more ticks per axis."""
+        return calibrate_axes(values)[0]
+
+
+def _tick_array(raw: Any, name: str, scale: str, minimum: int) -> np.ndarray:
+    ticks = np.asarray(raw, dtype=float)
+    if ticks.ndim != 2 or ticks.shape[1] != 2 or len(ticks) < minimum:
+        raise ValueError(f"{name} needs at least {minimum} [pixel, value] pairs")
+    if not np.isfinite(ticks).all():
+        raise ValueError(f"{name} contains a non-finite pixel or value")
+    if scale not in {"linear", "log"}:
+        raise ValueError("scale must be 'linear' or 'log'")
+    if scale == "log" and np.any(ticks[:, 1] <= 0):
+        raise ValueError(f"{name} on a log axis requires positive data")
+    ticks = ticks[np.argsort(ticks[:, 0])]
+    if np.any(np.diff(ticks[:, 0]) == 0):
+        raise ValueError(f"{name} needs distinct pixel positions")
+    return ticks
+
+
+def _fit_ticks(
+    ticks: np.ndarray, scale: str, name: str,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    pixels, values = ticks.T
+    delta = np.diff(values)
+    if not (np.all(delta > 0) or np.all(delta < 0)):
+        raise ValueError(f"{name} must be strictly monotone in pixel order")
+    if len(ticks) == 2:
+        return (float(pixels[0]), float(values[0])), (float(pixels[1]), float(values[1]))
+    # Values are printed labels. Fit the uncertain pixel positions as the
+    # response, then invert the fit at the outermost marked pixels.
+    z = np.log(values) if scale == "log" else values
+    centered = z - z.mean()
+    slope = float(centered @ (pixels - pixels.mean()) / (centered @ centered))
+    if not math.isfinite(slope) or slope == 0:
+        raise ValueError(f"Cannot fit {name} at this numeric precision")
+    ends = z.mean() + (pixels[[0, -1]] - pixels.mean()) / slope
+    if scale == "log":
+        ends = np.exp(ends)
+    return (float(pixels[0]), float(ends[0])), (float(pixels[-1]), float(ends[1]))
+
+
+def calibrate_axes(values: dict[str, Any]) -> tuple[AxisCalibration, dict[str, Any]]:
+    """Fit marked ticks and test independent check ticks in original pixels."""
+    if not isinstance(values, dict):
+        raise ValueError("calibration must be an object")
+    limit = float(values.get("max_residual_px", 2.0))
+    if not math.isfinite(limit) or limit < 0:
+        raise ValueError("max_residual_px must be finite and nonnegative")
+    scales = {a: str(values.get(f"{a}_scale", "linear")) for a in "xy"}
+    ticks = {}
+    if "x_ticks" in values or "y_ticks" in values:
+        if not {"x_ticks", "y_ticks"} <= values.keys():
+            raise ValueError("Supply both x_ticks and y_ticks")
+        for a in "xy":
+            ticks[a] = _tick_array(values[f"{a}_ticks"], f"{a}_ticks", scales[a], 2)
+        axis = AxisCalibration.from_tick_points(
+            *_fit_ticks(ticks["x"], scales["x"], "x_ticks"),
+            *_fit_ticks(ticks["y"], scales["y"], "y_ticks"),
+            x_scale=scales["x"], y_scale=scales["y"],
+        )
+    else:
+        required = AxisCalibration.__dataclass_fields__.keys() - {"x_scale", "y_scale"}
+        missing = required - values.keys()
+        if missing:
+            raise ValueError(f"Missing calibration limits: {', '.join(sorted(missing))}")
+        axis = AxisCalibration(**{k: float(values[k]) for k in required},
+                               x_scale=scales["x"], y_scale=scales["y"])
+        ticks["x"] = np.array([[axis.x_pixel_min, axis.x_data_min], [axis.x_pixel_max, axis.x_data_max]])
+        ticks["y"] = np.array([[axis.y_pixel_top, axis.y_data_max], [axis.y_pixel_bottom, axis.y_data_min]])
+    diagnostics = {}
+    for a in "xy":
+        check_key = f"{a}_check_ticks"
+        check = (_tick_array(values[check_key], check_key, scales[a], 1)
+                 if check_key in values else np.empty((0, 2)))
+        if any(np.intersect1d(ticks[a][:, i], check[:, i]).size for i in (0, 1)):
+            raise ValueError(f"{check_key} must be independent of fitted ticks")
+        pairs = np.vstack([ticks[a], check])
+        predicted = (axis.data_to_pixel(pairs[:, 1], axis.y_data_min)[0] if a == "x" else
+                     axis.data_to_pixel(axis.x_data_min, pairs[:, 1])[1])
+        errors = predicted - pairs[:, 0]
+        worst = int(np.argmax(np.abs(errors)))
+        maximum = abs(float(errors[worst]))
+        if not np.isfinite(errors).all() or maximum > limit + 1e-9:
+            px, value = pairs[worst]
+            raise ValueError(f"{a} tick {value:g} at {px:g} px has residual {maximum:.3g} px "
+                             f"(limit {limit:g} px). Check scale, labels, and pixel positions.")
+        lo, hi = ticks[a][[0, -1], 0]
+        initial, final = ((axis.x_data_min, axis.x_data_max) if a == "x"
+                          else (axis.y_data_max, axis.y_data_min))
+        resolution = ({"units_per_pixel": abs(final - initial) / float(hi - lo)}
+                      if scales[a] == "linear" else
+                      {"factor_per_pixel": math.exp(abs(math.log(final) - math.log(initial)) / (hi - lo))})
+        diagnostics[a] = {
+            "scale": scales[a], "tick_count": len(ticks[a]), "check_count": len(check),
+            "max_residual_px": maximum, "limit_px": limit, **resolution,
+            "ticks": [{"pixel": float(p), "value": float(v), "residual_px": float(e),
+                       "role": "fit" if i < len(ticks[a]) else "check"}
+                      for i, ((p, v), e) in enumerate(zip(pairs, errors))],
         }
-        filtered = {k: v for k, v in values.items() if k in allowed}
-        return cls(**filtered)
+    return axis, diagnostics
 
 
 def estimate_curve_color(image_rgb: np.ndarray) -> tuple[int, int, int]:
@@ -195,8 +278,10 @@ def _normalise_roi(roi: Sequence[float] | None, width: int, height: int) -> tupl
     if len(roi) != 4:
         raise ValueError("roi must be [left, top, right, bottom]")
     left, top, right, bottom = [int(round(v)) for v in roi]
-    left, right = sorted((max(0, left), min(width - 1, right)))
-    top, bottom = sorted((max(0, top), min(height - 1, bottom)))
+    left, right = sorted((left, right))
+    top, bottom = sorted((top, bottom))
+    left, right = max(0, left), min(width - 1, right)
+    top, bottom = max(0, top), min(height - 1, bottom)
     if right <= left or bottom <= top:
         raise ValueError("roi must describe a non-empty rectangle")
     return left, top, right, bottom
@@ -209,8 +294,8 @@ def color_distance_map(
 ) -> np.ndarray:
     """Compute per-pixel color distance in RGB or CIE Lab space."""
     target = np.asarray(target_rgb, dtype=np.float32)
-    if target.shape != (3,):
-        raise ValueError("color must contain three RGB values")
+    if target.shape != (3,) or not np.isfinite(target).all() or (target < 0).any() or (target > 255).any():
+        raise ValueError("color must contain three finite RGB values in [0, 255]")
     if color_space.lower() == "rgb":
         return np.sqrt(np.sum((crop_rgb.astype(np.float32) - target) ** 2, axis=2))
     if color_space.lower() == "lab":

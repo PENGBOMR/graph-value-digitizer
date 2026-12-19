@@ -23,16 +23,9 @@ from .core import (
     write_points_json,
     write_records_csv,
 )
-from .extractors import (
-    crop_region_zoom,
-    digitize_pixel_points,
-    extract_bar_chart,
-    extract_curve_band,
-    extract_multi_curves,
-    extract_scatter_points,
-    prepare_calibration_view,
-    render_verification_overlay,
-)
+from .extractors import crop_region_zoom, prepare_calibration_view
+from .jobs import run_chart
+from .batch import run_batch
 from .pdf_extract import crop_pdf_region, extract_pdf_vector_plot, inspect_pdf_figures
 
 try:
@@ -188,7 +181,7 @@ if FastMCP is not None:
         verify_image: str | None = None,
         dpi: int = 250,
     ) -> dict[str, Any]:
-        """Extract exact curve or bar+error-bar data directly from PDF vector paths and tick text.
+        """Extract curve or bar+error-bar data directly from PDF vector paths and tick text.
 
         Validates linear tick calibration with R^2 >= 0.995. Returns ``success=False`` cleanly
         on scanned/raster plots so the agent can switch to visual calibration without guessing.
@@ -256,6 +249,16 @@ if FastMCP is not None:
         exclude_boxes: list[list[float]] | None = None,
         bar_mode: str = "auto",
         require_baseline_anchor: bool = True,
+        track_continuity: bool = True,
+        error_bar_color: list[int] | None = None,
+        error_bar_tolerance: float = 85.0,
+        min_area: int = 6,
+        max_area: int = 2500,
+        min_bar_width: int = 6,
+        min_bar_height: int = 4,
+        min_band_height: int = 2,
+        metadata: dict[str, Any] | None = None,
+        expected_count: int | None = None,
     ) -> dict[str, Any]:
         """Unified multi-chart extractor for ``curve``, ``bar``, ``scatter``, or ``ribbon`` plots + visual QA overlay.
 
@@ -264,95 +267,28 @@ if FastMCP is not None:
         Pass ``exclude_boxes=[[left, top, right, bottom], ...]`` in image pixels to mask in-plot legends
         or annotations. Always pass ``verify_image`` so the agent can visually verify fit accuracy.
         """
-        image = load_image_rgb(image_path)
-        axis = AxisCalibration.from_dict(calibration)
-        ctype = chart_type.strip().lower()
-
-        curves = bars = scatters = ribbons = None
-        if ctype == "curve":
-            records = extract_multi_curves(
-                image,
-                axis,
-                series_list=series_list,
-                roi=roi,
-                samples=samples,
-                color_space=color_space,
-                track_continuity=True,
-                exclude_boxes=exclude_boxes,
-            )
-            curves = records
-        elif ctype == "bar":
-            records = extract_bar_chart(
-                image,
-                axis,
-                series_list=series_list,
-                orientation=orientation,
-                baseline_data=baseline_data,
-                detect_error_bars=detect_error_bars,
-                roi=roi,
-                color_space=color_space,
-                category_labels=category_labels,
-                exclude_boxes=exclude_boxes,
-                bar_mode=bar_mode,
-                require_baseline_anchor=require_baseline_anchor,
-            )
-            bars = records
-        elif ctype == "scatter":
-            records = extract_scatter_points(
-                image,
-                axis,
-                series_list=series_list,
-                roi=roi,
-                color_space=color_space,
-                detect_error_bars=detect_error_bars,
-                exclude_boxes=exclude_boxes,
-            )
-            scatters = records
-        elif ctype == "ribbon":
-            records = extract_curve_band(
-                image,
-                axis,
-                series_list=series_list,
-                roi=roi,
-                samples=samples,
-                color_space=color_space,
-                track_continuity=True,
-                exclude_boxes=exclude_boxes,
-            )
-            ribbons = records
-        else:
-            raise ValueError("chart_type must be 'curve', 'bar', 'scatter', or 'ribbon'")
-
-        out_csv_str: str | None = None
-        if output_csv:
-            skip_keys = {"bar_box", "err_top_pixel", "err_bottom_pixel", "err_left_pixel", "err_right_pixel"}
-            export_rows = [{k: v for k, v in r.items() if k not in skip_keys} for r in records]
-            out_csv_str = str(write_records_csv(export_rows, output_csv).resolve())
-
-        verify_str: str | None = None
-        if verify_image:
-            verify_str = str(
-                render_verification_overlay(
-                    image,
-                    axis,
-                    verify_image,
-                    curves=curves,
-                    bars=bars,
-                    scatters=scatters,
-                    ribbons=ribbons,
-                    exclude_boxes=exclude_boxes,
-                ).resolve()
-            )
-
-        return {
-            "image_path": str(Path(image_path).resolve()),
-            "chart_type": ctype,
-            "calibration": axis.to_dict(),
-            "record_count": len(records),
-            "records": records,
-            "output_csv": out_csv_str,
-            "verify_image": verify_str,
-        }
+        kind = chart_type.strip().lower()
+        if kind not in {"bar", "curve", "ribbon", "scatter"}:
+            raise ValueError("chart_type must be bar, curve, ribbon or scatter")
+        cfg = dict(calibration=calibration, series_list=series_list, roi=roi, color_space=color_space,
+                   exclude_boxes=exclude_boxes, metadata=metadata or {})
+        if expected_count is not None:
+            cfg["expected_count"] = expected_count
+        if kind in {"curve", "ribbon"}:
+            cfg.update(samples=samples, track_continuity=track_continuity)
+        if kind == "ribbon":
+            cfg.update(min_band_height=min_band_height)
+        if kind in {"bar", "scatter"}:
+            cfg.update(detect_error_bars=detect_error_bars, error_bar_tolerance=error_bar_tolerance)
+            if error_bar_color is not None:
+                cfg["error_bar_color"] = error_bar_color
+        if kind == "bar":
+            cfg.update(orientation=orientation, baseline_data=baseline_data, category_labels=category_labels,
+                       bar_mode=bar_mode, require_baseline_anchor=require_baseline_anchor,
+                       min_bar_width=min_bar_width, min_bar_height=min_bar_height)
+        if kind == "scatter":
+            cfg.update(min_area=min_area, max_area=max_area)
+        return run_chart(image_path, kind, cfg, output_csv=output_csv, verify_image=verify_image)
 
     @mcp.tool()
     def digitize_agent_points(
@@ -362,6 +298,8 @@ if FastMCP is not None:
         output_csv: str | None = None,
         verify_image: str | None = None,
         exclude_boxes: list[list[float]] | None = None,
+        metadata: dict[str, Any] | None = None,
+        expected_count: int | None = None,
     ) -> dict[str, Any]:
         """Convert agent-read pixel coordinates directly into calibrated X/Y data + visual overlay.
 
@@ -370,31 +308,48 @@ if FastMCP is not None:
         annotated panels where native vision reads coordinates from ``chart_calibration_view`` /
         ``chart_zoom_region``.
         """
-        image = load_image_rgb(image_path)
-        axis = AxisCalibration.from_dict(calibration)
-        records = digitize_pixel_points(pixel_points, axis)
-        out_csv_str = str(write_records_csv(records, output_csv).resolve()) if output_csv else None
-        verify_str = (
-            str(
-                render_verification_overlay(
-                    image,
-                    axis,
-                    verify_image,
-                    pixel_points=records,
-                    exclude_boxes=exclude_boxes,
-                ).resolve()
-            )
-            if verify_image
-            else None
-        )
-        return {
-            "image_path": str(Path(image_path).resolve()),
-            "calibration": axis.to_dict(),
-            "record_count": len(records),
-            "records": records,
-            "output_csv": out_csv_str,
-            "verify_image": verify_str,
-        }
+        cfg = dict(calibration=calibration, pixel_points=pixel_points, exclude_boxes=exclude_boxes,
+                   metadata=metadata or {})
+        if expected_count is not None:
+            cfg["expected_count"] = expected_count
+        return run_chart(image_path, "points", cfg, output_csv=output_csv, verify_image=verify_image)
+
+    @mcp.tool()
+    def digitize_agent_intervals(
+        image_path: str,
+        calibration: dict[str, Any],
+        pixel_intervals: list[dict[str, Any]] | None = None,
+        orientation: str = "horizontal",
+        output_csv: str | None = None,
+        verify_image: str | None = None,
+        exclude_boxes: list[list[float]] | None = None,
+        metadata: dict[str, Any] | None = None,
+        interval_style: dict[str, Any] | None = None,
+        roi: list[float] | None = None,
+        expected_count: int | None = None,
+    ) -> dict[str, Any]:
+        """Convert marked intervals (e.g. forest plots). Each row needs label, x_pixel, y_pixel
+        and one or both of start_pixel, end_pixel along the value axis. Omitted bounds stay null.
+        Alternatively supply interval_style with a color [R,G,B] to find same-color capped intervals.
+        """
+        cfg = dict(calibration=calibration, orientation=orientation,
+                   exclude_boxes=exclude_boxes, metadata=metadata or {})
+        if pixel_intervals is not None:
+            cfg["pixel_intervals"] = pixel_intervals
+        if interval_style is not None:
+            cfg["interval_style"] = interval_style
+        if roi is not None:
+            cfg["roi"] = roi
+        if expected_count is not None:
+            cfg["expected_count"] = expected_count
+        return run_chart(image_path, "interval", cfg, output_csv=output_csv, verify_image=verify_image)
+
+    @mcp.tool()
+    def digitize_batch(manifest_path: str, output_dir: str) -> dict[str, Any]:
+        """Run a local JSON manifest in a new or empty folder. Inspect the offline review index
+        and read each panel's warnings before using any results. Failures are isolated by panel.
+        """
+        return run_batch(manifest_path, output_dir)
 
 
 def main() -> None:

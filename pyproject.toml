@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "graph-value-digitizer"
-version = "0.3.0"
+dynamic = ["version"]
 description = "PDF and 2-D scientific chart value digitizer for native-vision AI agents (vector PDF extraction, pixel-ruler calibration, CLI, MCP, and Agent Skill)"
 readme = "README.md"
 license = {text = "MIT"}
@@ -24,6 +24,9 @@ dev = ["pytest>=8.0", "matplotlib>=3.8"]
 
 [project.scripts]
 graph-digitizer = "graph_digitizer.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "graph_digitizer.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["graph_digitizer*"]

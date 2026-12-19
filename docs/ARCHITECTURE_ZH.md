@@ -1,6 +1,6 @@
-# Graph Value Digitizer V0.3 架构与接口说明
+# Graph Value Digitizer V0.4 架构与接口说明
 
-本文档面向开发者与具备原生视觉能力的 AI Agent，说明 `graph-value-digitizer` V0.3 的模块划分、CLI/MCP 接口、依赖结构与已知边界。
+本文档面向开发者与具备原生视觉能力的 AI Agent，说明 `graph-value-digitizer` V0.4 的模块划分、CLI/MCP 接口、依赖结构与已知边界。
 
 ## 1. 核心定位与分工
 
@@ -14,16 +14,19 @@
 
 ## 2. 目录与模块结构
 
-- `graph_digitizer/core.py`：线性/对数坐标映射（四角或任意两刻度点）、开放 L 形/全框绘图区检测、前景调色板提取、RGB/CIE Lab 颜色距离计算、CSV/JSON 导出。
+- `graph_digitizer/core.py`：线性/对数坐标映射（边界值或多刻度拟合与独立检查）、开放 L 形/全框绘图区检测、前景调色板提取、RGB/CIE Lab 颜色距离计算、CSV/JSON 导出。
 - `graph_digitizer/pdf_extract.py`：中英文图注发现、300–350 DPI 图区与子图裁切、原生与三线表 CSV 导出、矢量 PDF 坐标轴拟合（含 `x_scale`/`y_scale`/`bar_orientation` 输出）及柱状图/误差棒/贝塞尔与单色曲线/混合面板直提。
 - `graph_digitizer/extractors.py`：像素标尺图、4 倍放大镜、遮罩排除（`exclude_boxes`）、多曲线追踪、垂直/水平及描边柱状图与误差棒、置信带（`extract_curve_band`）、散点图、保留 `group`/`stat` 元数据的点读换算及复核图渲染。
+- `graph_digitizer/jobs.py` 让命令行和 MCP 共用同一套读图、校准、数量核对与输出步骤。
+- `graph_digitizer/intervals.py` 处理区间中心与端帽，区分缺失端点、正反轴和对数轴。
+- `graph_digitizer/batch.py` 按清单逐图提取，生成本地复核页并保留失败记录。
 - `graph_digitizer/cli.py`：命令行入口（`graph-digitizer` / `python -m graph_digitizer.cli`），内置 Windows UTF-8 控制台安全配置、BOM 兼容 JSON 读取与全子命令 `--json-out` 输出。
-- `graph_digitizer/mcp_server.py`：stdio 本地 MCP Server，提供 10 个工具并完全向后兼容 V0.1/V0.2 接口。
+- `graph_digitizer/mcp_server.py`：stdio 本地 MCP Server，提供 12 个工具并保留 V0.1/V0.2 接口。
 - `graph_digitizer/gui.py`：可选的 PySide6 桌面交互界面，采用延迟导入保护；未安装 `.[gui]` 时仅在启动 GUI 或访问 Qt 类时抛出清晰 `ImportError`，不影响核心包、CLI 和 MCP Server 导入运行。
-- `SKILL.md`：面向多模态 Agent 的 5 步标准提数流程规范与 `job.json` 模板。
+- `SKILL.md`：面向多模态 Agent 的 任务入口，`references/` 存放配置和批量提取说明。
 - `tests/`：纯合成数据回归测试套件与标准库仓库体检脚本 `tests/check_repo_hygiene.py`。
 
-## 3. 10 个 MCP 工具与 6 个 CLI 子命令对照
+## 3. 12 个 MCP 工具与 7 个 CLI 子命令对照
 
 | 阶段 | MCP 工具 | CLI 子命令 | 主要参数 / 能力 |
 |---|---|---|---|
@@ -34,11 +37,13 @@
 | 亚像素放大 | `chart_zoom_region` | `zoom` | `--box`、`--out`、`--scale`、`--grid-step`、`--json-out` |
 | 多图型光栅提取 | `extract_chart_series` | `extract --type curve\|bar\|scatter\|ribbon` | `--config`、`--out-csv`、`--verify`、`--json-out`；支持 `exclude_boxes`、`bar_mode`、`require_baseline_anchor` |
 | 视觉点读换算 | `digitize_agent_points` | `extract --type points` | `--config`、`--out-csv`、`--verify`、`--json-out`；保留 `group`/`stat` 标签并支持 `exclude_boxes` |
+| 森林图与区间 | `digitize_agent_intervals` | `extract --type interval` | [参数与示例](../references/chart-jobs.md) |
+| 多图提取 | `digitize_batch` | `batch` | [批量清单](../references/batch.md) |
 | V0.1 兼容 | `image_info` / `extract_graph_data` / `export_graph_data` | — | 保持 V0.1 参数和返回结构向后兼容 |
 
 ## 4. 安装与可选依赖
 
-要求 Python 3.11 及以上。V0.3 将 `PySide6` 移入可选依赖组 `gui`，无头服务器、CI 环境和仅使用 CLI/MCP 的用户无需安装 Qt 运行库。
+要求 Python 3.11 及以上。V0.3 起将 `PySide6` 移入可选依赖组 `gui`，无头服务器、CI 环境和仅使用 CLI/MCP 的用户无需安装 Qt 运行库。
 
 ```bash
 # 核心安装（CLI + MCP + PDF/图像提取，无 PySide6）
@@ -53,7 +58,7 @@ pip install -e ".[gui]"
 
 也可通过 `pip install -r requirements.txt` 安装核心运行依赖。MCP 客户端配置可参考 [../codex_config.example.toml](../codex_config.example.toml) 与 [../mcp_config.example.json](../mcp_config.example.json)。
 
-## 5. 校验与质量门禁
+## 5. 测试
 
 ```bash
 # 仓库卫生检查（Python 语法、零 .pyc、零提交 PDF、零本机个人路径）
@@ -66,7 +71,7 @@ python -B -m pytest -v
 graph-digitizer --help
 ```
 
-GitHub Actions 工作流（[../.github/workflows/validate.yml](../.github/workflows/validate.yml)）在 `ubuntu-latest` 与 `windows-latest`、Python 3.11 与 3.13 矩阵上自动执行上述检查，无需安装 `PySide6`。
+GitHub Actions 工作流（[../.github/workflows/validate.yml](../.github/workflows/validate.yml)）在 `ubuntu-latest` 与 `windows-latest`、Python 3.11、3.13 和最新稳定版 Python 3上自动执行上述检查，无需安装 `PySide6`。
 
 ## 6. 已知边界与许可声明
 

@@ -27,7 +27,6 @@ from .core import (
     detect_plot_box,
     detect_plot_palette,
     estimate_curve_color,
-    extract_curve_points,
     load_image_rgb,
     save_image_rgb,
 )
@@ -73,7 +72,7 @@ def prepare_calibration_view(
     canvas_w = width + margin_l + margin_r
     canvas_h = height + margin_t + margin_b
     canvas = Image.new("RGB", (canvas_w, canvas_h), (250, 250, 250))
-    base = Image.fromarray(img_rgb, mode="RGB").convert("RGBA")
+    base = Image.fromarray(img_rgb).convert("RGBA")
 
     # Draw subtle translucent coordinate grid over the plot
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -167,7 +166,7 @@ def crop_region_zoom(
     crop = img_rgb[top : bottom + 1, left : right + 1]
     ch, cw = crop.shape[:2]
     zw, zh = cw * scale, ch * scale
-    zoomed = Image.fromarray(crop, mode="RGB").resize((zw, zh), resample=Image.Resampling.NEAREST).convert("RGBA")
+    zoomed = Image.fromarray(crop).resize((zw, zh), resample=Image.Resampling.NEAREST).convert("RGBA")
 
     overlay = Image.new("RGBA", (zw, zh), (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
@@ -244,6 +243,13 @@ def _build_exclusion_mask(
     return mask
 
 
+def _touches_exclusion(
+    mask: np.ndarray | None, x0: int, y0: int, x1: int, y1: int
+) -> bool:
+    """Check the mark and the immediately adjacent pixels for clipping."""
+    return mask is not None and bool(mask[max(0, y0 - 1) : y1 + 2, max(0, x0 - 1) : x1 + 2].any())
+
+
 def _estimate_plot_background_rgb(crop_rgb: np.ndarray) -> np.ndarray:
     """Estimate dominant neutral plot background color (typically white or light ggplot gray)."""
     pixels = crop_rgb.reshape(-1, 3).astype(np.int16)
@@ -304,27 +310,75 @@ def _background_shield_mask(
     return (bg_dist < dist_target) & (bg_dist <= max(bg_thresh, min(min_bg_cap * 0.8, target_bg_d * 0.45)))
 
 
-def _extract_curve_points_masked(
+def _max_gap(spec: dict[str, Any], key: str = "max_gap", default: int = 0) -> int:
+    gap = spec.get(key, default)
+    if isinstance(gap, bool) or not isinstance(gap, int) or gap < 0:
+        raise ValueError(f"{key} must be a non-negative integer number of missing pixels")
+    return gap
+
+
+def _sample_segments(
+    pixel_rows: Sequence[tuple[float, ...]],
+    samples: int | None,
+    max_gap: int,
+    excluded: np.ndarray | None,
+) -> list[np.ndarray]:
+    """Sample a common X grid only inside supported runs, in original image coordinates.
+
+    Rows contain X followed by one or more Y coordinates. Missing columns split
+    a run unless the caller explicitly allows short gaps. Never interpolate
+    over an exclusion rectangle intersecting the trace or ribbon.
+    """
+    if samples is not None and samples < 2:
+        raise ValueError("samples must be at least 2")
+    if not pixel_rows:
+        return []
+    rows = np.asarray(pixel_rows, dtype=np.float64)
+    gaps = np.diff(rows[:, 0]) - 1
+    breaks = gaps > max_gap
+    if excluded is not None and max_gap:
+        for i in np.flatnonzero((gaps > 0) & ~breaks):
+            x0, x1 = int(rows[i, 0]), int(rows[i + 1, 0])
+            ys = rows[i : i + 2, 1:]
+            breaks[i] = excluded[math.floor(ys.min()) : math.ceil(ys.max()) + 1, x0 + 1 : x1].any()
+
+    segments = np.split(rows, np.flatnonzero(breaks) + 1)
+    if samples is None or len(rows) < 2:
+        return segments
+    grid = np.linspace(rows[0, 0], rows[-1, 0], int(samples))
+    sampled = []
+    for segment in segments:
+        start = grid.searchsorted(segment[0, 0])
+        end = grid.searchsorted(segment[-1, 0], side="right")
+        xs = grid[start:end]
+        if xs.size:
+            ys = [np.interp(xs, segment[:, 0], col) for col in segment[:, 1:].T]
+            sampled.append(np.column_stack([xs, *ys]))
+    return sampled
+
+
+def _trace_curve(
     image_rgb: np.ndarray,
-    calibration: AxisCalibration,
     color: Sequence[int] | None,
     tolerance: float,
     roi: Sequence[float] | None,
     samples: int | None,
     color_space: str,
     track_continuity: bool,
-    excluded_full: np.ndarray,
-) -> list[dict[str, float]]:
-    """Extract curve points while ignoring pixels inside ``excluded_full``."""
+    excluded_full: np.ndarray | None,
+    max_gap: int,
+) -> list[np.ndarray]:
+    """Trace curve pixels, starting a new track after a gap in the data."""
     if tolerance <= 0:
         raise ValueError("tolerance must be positive")
     height, width = image_rgb.shape[:2]
     left, top, right, bottom = _normalise_roi(roi, width, height)
     target = color if color is not None else estimate_curve_color(image_rgb)
     crop = image_rgb[top : bottom + 1, left : right + 1]
-    excluded_crop = excluded_full[top : bottom + 1, left : right + 1]
     distance = color_distance_map(crop, target, color_space=color_space)
-    mask = (distance <= float(tolerance)) & (~excluded_crop)
+    mask = distance <= float(tolerance)
+    if excluded_full is not None:
+        mask &= ~excluded_full[top : bottom + 1, left : right + 1]
 
     points: list[tuple[float, float]] = []
     prev_y: float | None = None
@@ -334,6 +388,8 @@ def _extract_curve_points_masked(
     for x_index in range(mask.shape[1]):
         ys = np.flatnonzero(mask[:, x_index])
         if ys.size < 1:
+            if prev_x_idx is not None and x_index - prev_x_idx > max_gap:
+                prev_y = None
             continue
         if not track_continuity or prev_y is None:
             y_val = float(np.median(ys))
@@ -356,19 +412,7 @@ def _extract_curve_points_masked(
         prev_x_idx = x_index
         points.append((left + x_index, top + y_val))
 
-    if not points:
-        return []
-    arr = np.asarray(points, dtype=np.float64)
-    arr = arr[np.argsort(arr[:, 0])]
-    if samples is not None:
-        if samples < 2:
-            raise ValueError("samples must be at least 2")
-        if arr.shape[0] >= 2:
-            x_values = np.linspace(arr[0, 0], arr[-1, 0], int(samples))
-            y_values = np.interp(x_values, arr[:, 0], arr[:, 1])
-            arr = np.column_stack((x_values, y_values))
-    x_data, y_data = calibration.pixel_to_data(arr[:, 0], arr[:, 1])
-    return [{"x": float(x), "y": float(y)} for x, y in zip(x_data, y_data)]
+    return _sample_segments(points, samples, max_gap, excluded_full)
 
 
 def extract_multi_curves(
@@ -381,7 +425,11 @@ def extract_multi_curves(
     track_continuity: bool = True,
     exclude_boxes: Sequence[Sequence[float]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract one or multiple named curve series into tidy long-format rows."""
+    """Trace curves without filling gaps by default.
+
+    Each series can opt into interpolation across up to ``max_gap`` missing
+    pixel columns. Disconnected runs are distinguished by ``segment_id``.
+    """
     height, width = image_rgb.shape[:2]
     eff_roi = list(roi) if roi is not None else calibration.plot_box()
     # Inset 2 px to avoid touching black frame borders
@@ -397,31 +445,17 @@ def extract_multi_curves(
         color = spec.get("color")
         default_tol = 22.0 if color_space.lower() == "lab" else 65.0
         tol = float(spec.get("tolerance", default_tol))
-        if excluded_full is None:
-            pts = extract_curve_points(
-                image_rgb,
-                calibration,
-                color=color,
-                tolerance=tol,
-                roi=eff_roi,
-                samples=samples,
-                color_space=color_space,
-                track_continuity=track_continuity,
-            )
-        else:
-            pts = _extract_curve_points_masked(
-                image_rgb,
-                calibration,
-                color=color,
-                tolerance=tol,
-                roi=eff_roi,
-                samples=samples,
-                color_space=color_space,
-                track_continuity=track_continuity,
-                excluded_full=excluded_full,
-            )
-        for pt in pts:
-            records.append({"series": name, "x": pt["x"], "y": pt["y"]})
+        segments = _trace_curve(
+            image_rgb, color, tol, eff_roi, samples, color_space,
+            track_continuity, excluded_full, _max_gap(spec),
+        )
+        for segment_id, segment in enumerate(segments, 1):
+            xs, ys = calibration.pixel_to_data(segment[:, 0], segment[:, 1])
+            for x, y in zip(xs, ys):
+                row = {"series": name, "x": float(x), "y": float(y)}
+                if len(segments) > 1:
+                    row["segment_id"] = segment_id
+                records.append(row)
     return records
 
 
@@ -441,7 +475,9 @@ def extract_curve_band(
     Each item in ``series_list`` accepts ``{"name": "...", "color": [R, G, B]}`` for the
     shaded ribbon fill, plus optional ``"tolerance"``, ``"line_color"`` (central trend curve
     RGB if present), ``"line_tolerance"``, and ``"max_internal_gap"`` (default 12 px, bridging
-    gridlines or a central line splitting the shaded band).
+    gridlines or a central line splitting the shaded band). ``max_gap`` controls
+    interpolation along X as in extract_multi_curves. Without detected central
+    line pixels, y_mid is the midpoint in pixel space, not a statistical estimate.
     """
     height, width = image_rgb.shape[:2]
     eff_roi = list(roi) if roi is not None else calibration.plot_box()
@@ -495,7 +531,8 @@ def extract_curve_band(
         else:
             combined = clean_band
 
-        max_internal_gap = int(spec.get("max_internal_gap", 12))
+        max_gap = _max_gap(spec)
+        max_internal_gap = _max_gap(spec, "max_internal_gap", 12)
         col_rows: list[tuple[float, float, float, float]] = []
         prev_top: float | None = None
         prev_bot: float | None = None
@@ -506,15 +543,18 @@ def extract_curve_band(
         for x_index in range(combined.shape[1]):
             ys = np.flatnonzero(combined[:, x_index])
             if ys.size < 1:
+                if prev_x_idx is not None and x_index - prev_x_idx > max_gap:
+                    prev_top = prev_bot = None
                 continue
-            splits = np.where(np.diff(ys) > max_internal_gap)[0] + 1
+            splits = np.where(np.diff(ys) - 1 > max_internal_gap)[0] + 1
             clusters = np.split(ys, splits)
-            valid_clusters = [
-                c
-                for c in clusters
-                if bool(clean_band[c, x_index].any())
-                and (int(c[-1]) - int(c[0]) + 1) >= min_band_height
-            ]
+            valid_clusters = []
+            for c in clusters:
+                # A line can bridge a band internally. Only the fill can define
+                # the outer bounds, never a nearby label or another trend line.
+                fill = c[clean_band[c, x_index]]
+                if fill.size and int(fill[-1]) - int(fill[0]) + 1 >= min_band_height:
+                    valid_clusters.append(fill)
             if not valid_clusters:
                 continue
 
@@ -523,7 +563,7 @@ def extract_curve_band(
                     line_backed = [
                         c
                         for c in valid_clusters
-                        if bool(line_mask[max(0, int(c[0]) - 3) : min(combined.shape[0], int(c[-1]) + 4), x_index].any())
+                        if bool(line_mask[c[0] : c[-1] + 1, x_index].any())
                     ]
                     pool = line_backed or valid_clusters
                 else:
@@ -542,20 +582,21 @@ def extract_curve_band(
                 if not overlaps and abs(chosen_mid - prev_mid) > max_jump and len(col_rows) >= 3:
                     continue
                 if line_mask is not None and not overlaps and len(col_rows) >= 3:
-                    has_line = bool(
-                        line_mask[
-                            max(0, int(chosen[0]) - 4) : min(combined.shape[0], int(chosen[-1]) + 5),
-                            x_index,
-                        ].any()
-                    )
+                    has_line = bool(line_mask[chosen[0] : chosen[-1] + 1, x_index].any())
                     if not has_line and abs(chosen_mid - prev_mid) > max(12.0, combined.shape[0] * 0.08):
                         continue
 
             y_top_rel = float(chosen[0])
             y_bot_rel = float(chosen[-1])
+            # A mask cutting through a ribbon would create a spurious boundary.
+            if excluded_crop is not None and excluded_crop[
+                max(0, int(y_top_rel) - 1) : int(y_bot_rel) + 2, x_index
+            ].any():
+                prev_top = prev_bot = None
+                continue
             if line_mask is not None:
-                ly_start = max(0, int(y_top_rel) - 3)
-                ly_end = min(combined.shape[0] - 1, int(y_bot_rel) + 3)
+                ly_start = int(y_top_rel)
+                ly_end = int(y_bot_rel)
                 l_ys = np.flatnonzero(line_mask[ly_start : ly_end + 1, x_index])
                 if l_ys.size:
                     y_mid_rel = float(np.median(l_ys + ly_start))
@@ -569,41 +610,21 @@ def extract_curve_band(
             prev_x_idx = x_index
             col_rows.append((left + float(x_index), top + y_top_rel, top + y_mid_rel, top + y_bot_rel))
 
-        if not col_rows:
-            continue
-
-        arr = np.asarray(col_rows, dtype=np.float64)
-        arr = arr[np.argsort(arr[:, 0])]
-        xs_px = arr[:, 0]
-        yt_px = arr[:, 1]
-        ym_px = arr[:, 2]
-        yb_px = arr[:, 3]
-
-        if samples is not None:
-            if samples < 2:
-                raise ValueError("samples must be at least 2")
-            if arr.shape[0] >= 2:
-                target_x = np.linspace(xs_px[0], xs_px[-1], int(samples))
-                yt_px = np.interp(target_x, xs_px, yt_px)
-                ym_px = np.interp(target_x, xs_px, ym_px)
-                yb_px = np.interp(target_x, xs_px, yb_px)
-                xs_px = target_x
-
-        x_data, y_top_data = calibration.pixel_to_data(xs_px, yt_px)
-        _, y_mid_data = calibration.pixel_to_data(xs_px, ym_px)
-        _, y_bot_data = calibration.pixel_to_data(xs_px, yb_px)
-        for xv, ya, ym, yb in zip(x_data, y_top_data, y_mid_data, y_bot_data):
-            lo, hi = (float(ya), float(yb)) if float(ya) <= float(yb) else (float(yb), float(ya))
-            mid = float(np.clip(float(ym), lo, hi))
-            records.append(
-                {
-                    "series": name,
-                    "x": float(xv),
-                    "y_low": lo,
-                    "y_mid": mid,
-                    "y_high": hi,
+        segments = _sample_segments(col_rows, samples, max_gap, excluded_full)
+        for segment_id, segment in enumerate(segments, 1):
+            xs_px, yt_px, ym_px, yb_px = segment.T
+            x_data, y_top_data = calibration.pixel_to_data(xs_px, yt_px)
+            _, y_mid_data = calibration.pixel_to_data(xs_px, ym_px)
+            _, y_bot_data = calibration.pixel_to_data(xs_px, yb_px)
+            for xv, ya, ym, yb in zip(x_data, y_top_data, y_mid_data, y_bot_data):
+                lo, hi = sorted((float(ya), float(yb)))
+                row = {
+                    "series": name, "x": float(xv), "y_low": lo,
+                    "y_mid": float(np.clip(ym, lo, hi)), "y_high": hi,
                 }
-            )
+                if len(segments) > 1:
+                    row["segment_id"] = segment_id
+                records.append(row)
     return records
 
 
@@ -635,7 +656,7 @@ def _detect_vertical_error_bar(
     if excluded_mask is not None:
         excl_strip = excluded_mask[y0 : y1 + 1, x0 : x1 + 1]
         matched &= ~excl_strip
-        row_excluded = excl_strip.all(axis=1)
+        row_excluded = excl_strip[:, cx - x0]
     else:
         row_excluded = None
     dark_row = matched.any(axis=1)
@@ -649,6 +670,8 @@ def _detect_vertical_error_bar(
         started = False
         for r in range(rel_anchor, -1, -1):
             if row_excluded is not None and row_excluded[r]:
+                if gap == 0:
+                    top_hit = None  # A mask cutting the stem is not a visible endpoint.
                 break
             if dark_row[r]:
                 top_hit = y0 + r
@@ -667,6 +690,8 @@ def _detect_vertical_error_bar(
         started = False
         for r in range(rel_anchor, dark_row.size):
             if row_excluded is not None and row_excluded[r]:
+                if gap == 0:
+                    bot_hit = None
                 break
             if dark_row[r]:
                 bot_hit = y0 + r
@@ -700,65 +725,38 @@ def _detect_horizontal_error_bar(
     trace_right: bool = True,
 ) -> tuple[float | None, float | None]:
     """Trace a horizontal error bar leftward and rightward from ``(anchor_x, cy)``."""
-    h, w = image_rgb.shape[:2]
-    y0 = max(0, cy - search_half_width)
-    y1 = min(h - 1, cy + search_half_width)
-    x0 = max(0, left_limit)
-    x1 = min(w - 1, right_limit)
-    if x1 < x0 or y1 < y0:
-        return (None, None)
-    strip = image_rgb[y0 : y1 + 1, x0 : x1 + 1]
-    dist = color_distance_map(strip, error_bar_color, color_space="rgb")
-    matched = dist <= tolerance
-    if excluded_mask is not None:
-        excl_strip = excluded_mask[y0 : y1 + 1, x0 : x1 + 1]
-        matched &= ~excl_strip
-        col_excluded = excl_strip.all(axis=0)
-    else:
-        col_excluded = None
-    dark_col = matched.any(axis=0)
+    return _detect_vertical_error_bar(
+        image_rgb.swapaxes(0, 1), cy, anchor_x, left_limit, right_limit,
+        error_bar_color=error_bar_color, tolerance=tolerance,
+        search_half_width=search_half_width, max_gap=max_gap,
+        excluded_mask=excluded_mask.T if excluded_mask is not None else None,
+        trace_up=trace_left, trace_down=trace_right,
+    )
 
-    rel_anchor = max(0, min(dark_col.size - 1, anchor_x - x0))
 
-    left_hit: int | None = None
-    if trace_left:
-        gap = 0
-        started = False
-        for c in range(rel_anchor, -1, -1):
-            if col_excluded is not None and col_excluded[c]:
-                break
-            if dark_col[c]:
-                left_hit = x0 + c
-                started = True
-                gap = 0
-            else:
-                gap += 1
-                limit = max_gap if started else 6
-                if gap > limit:
-                    break
-
-    right_hit: int | None = None
-    if trace_right:
-        gap = 0
-        started = False
-        for c in range(rel_anchor, dark_col.size):
-            if col_excluded is not None and col_excluded[c]:
-                break
-            if dark_col[c]:
-                right_hit = x0 + c
-                started = True
-                gap = 0
-            else:
-                gap += 1
-                limit = max_gap if started else 6
-                if gap > limit:
-                    break
-
-    if left_hit is not None and abs(left_hit - anchor_x) < 3:
-        left_hit = None
-    if right_hit is not None and abs(right_hit - anchor_x) < 3:
-        right_hit = None
-    return (float(left_hit) if left_hit is not None else None, float(right_hit) if right_hit is not None else None)
+def _record_error_endpoints(
+    row: dict[str, Any],
+    calibration: AxisCalibration,
+    center_pixel: float,
+    endpoints: tuple[float | None, float | None],
+    *,
+    horizontal: bool = False,
+) -> None:
+    """Keep physical endpoint positions, but order error limits in data units."""
+    value = row["value"] if "value" in row else row["y"]
+    sides = ("left", "right") if horizontal else ("top", "bottom")
+    for side, px in zip(sides, endpoints):
+        if px is None:
+            continue
+        if horizontal:
+            endpoint, _ = calibration.pixel_to_data(px, center_pixel)
+        else:
+            _, endpoint = calibration.pixel_to_data(center_pixel, px)
+        high = endpoint > value
+        row["err_high" if high else "err_low"] = float(endpoint)
+        if "value" in row:
+            row["err_plus" if high else "err_minus"] = abs(float(endpoint) - value)
+        row[f"err_{side}_pixel"] = px
 
 
 def _fill_small_holes(mask_u8: np.ndarray, max_hole_area: int, max_hole_dim: int) -> np.ndarray:
@@ -1003,7 +1001,13 @@ def extract_bar_chart(
     excluded_full = _build_exclusion_mask(height, width, exclude_boxes)
     excluded_crop = excluded_full[top : bottom + 1, left : right + 1] if excluded_full is not None else None
 
-    base_x_px, base_y_px = calibration.data_to_pixel(baseline_data, baseline_data)
+    value_scale = calibration.y_scale if orientation == "vertical" else calibration.x_scale
+    if not math.isfinite(baseline_data) or (value_scale == "log" and baseline_data <= 0):
+        raise ValueError("baseline_data must be finite and positive on a logarithmic value axis")
+    base_x_px, base_y_px = calibration.data_to_pixel(
+        baseline_data if orientation == "horizontal" else calibration.x_data_min,
+        baseline_data if orientation == "vertical" else calibration.y_data_min,
+    )
     base_y_px = float(np.clip(base_y_px, top, bottom))
     base_x_px = float(np.clip(base_x_px, left, right))
 
@@ -1145,7 +1149,7 @@ def extract_bar_chart(
         for ax0, ay0, ax1, ay1, tip_px in detected_boxes:
             cx = (ax0 + ax1) / 2.0
             cy = (ay0 + ay1) / 2.0
-            if excluded_full is not None and excluded_full[int(round(cy)), int(round(cx))]:
+            if _touches_exclusion(excluded_full, ax0, ay0, ax1, ay1):
                 continue
 
             if orientation == "vertical":
@@ -1174,16 +1178,7 @@ def extract_bar_chart(
                         trace_up=trace_up,
                         trace_down=trace_down,
                     )
-                    if etop is not None:
-                        _, err_high = calibration.pixel_to_data(cx, etop)
-                        record["err_high"] = float(err_high)
-                        record["err_plus"] = float(err_high - y_val)
-                        record["err_top_pixel"] = etop
-                    if ebot is not None:
-                        _, err_low = calibration.pixel_to_data(cx, ebot)
-                        record["err_low"] = float(err_low)
-                        record["err_minus"] = float(y_val - err_low)
-                        record["err_bottom_pixel"] = ebot
+                    _record_error_endpoints(record, calibration, cx, (etop, ebot))
                 bars.append(record)
             else:
                 x_val, y_val = calibration.pixel_to_data(tip_px, cy)
@@ -1211,16 +1206,7 @@ def extract_bar_chart(
                         trace_left=trace_left,
                         trace_right=trace_right,
                     )
-                    if eright is not None:
-                        err_high, _ = calibration.pixel_to_data(eright, cy)
-                        record["err_high"] = float(err_high)
-                        record["err_plus"] = float(err_high - x_val)
-                        record["err_right_pixel"] = eright
-                    if eleft is not None:
-                        err_low, _ = calibration.pixel_to_data(eleft, cy)
-                        record["err_low"] = float(err_low)
-                        record["err_minus"] = float(x_val - err_low)
-                        record["err_left_pixel"] = eleft
+                    _record_error_endpoints(record, calibration, cy, (eleft, eright), horizontal=True)
                 bars.append(record)
 
     bars.sort(key=lambda b: b["center_pixel"])
@@ -1274,6 +1260,12 @@ def extract_scatter_points(
         if excluded_crop is not None:
             mask_bool &= ~excluded_crop
         mask = mask_bool.astype(np.uint8) * 255
+        same_colour = detect_error_bars and _color_pair_distance(color, error_bar_color, "rgb") <= error_bar_tolerance
+        if same_colour:
+            # Separate narrow same-colour stems and caps before computing centroids.
+            # Trace the error bars on the unchanged original image below.
+            kernel = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
         num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
 
         pts_local: list[dict[str, Any]] = []
@@ -1294,7 +1286,7 @@ def extract_scatter_points(
                 continue  # Skip inward axis tick marks touching plot frame border
             cx = left + float(centroids[lbl][0])
             cy = top + float(centroids[lbl][1])
-            if excluded_full is not None and excluded_full[int(round(cy)), int(round(cx))]:
+            if _touches_exclusion(excluded_crop, bx, by, bx + bw - 1, by + bh - 1):
                 continue
             xv, yv = calibration.pixel_to_data(cx, cy)
             rec: dict[str, Any] = {
@@ -1316,14 +1308,13 @@ def extract_scatter_points(
                     tolerance=error_bar_tolerance,
                     excluded_mask=excluded_full,
                 )
-                if etop is not None:
-                    _, eh = calibration.pixel_to_data(cx, etop)
-                    rec["err_high"] = float(eh)
-                    rec["err_top_pixel"] = etop
-                if ebot is not None:
-                    _, el = calibration.pixel_to_data(cx, ebot)
-                    rec["err_low"] = float(el)
-                    rec["err_bottom_pixel"] = ebot
+                # The top and bottom of the marker itself are not error bars.
+                margin = 1 if same_colour else 0  # opening can remove a one-pixel tip
+                if etop is not None and etop >= top + by - margin:
+                    etop = None
+                if ebot is not None and ebot <= top + by + bh - 1 + margin:
+                    ebot = None
+                _record_error_endpoints(rec, calibration, cx, (etop, ebot))
             pts_local.append(rec)
 
         pts_local.sort(key=lambda r: r["x"])
@@ -1417,6 +1408,18 @@ def _draw_dashed_rect(
     _draw_dashed_line(draw, (x0, y1), (x0, y0), fill=fill, width=width, dash=dash, gap=gap)
 
 
+def _overlay_segments(
+    rows: Sequence[dict[str, Any]],
+) -> list[tuple[int, list[dict[str, Any]]]]:
+    """Keep a series' colour across disconnected runs without drawing between them."""
+    colours: dict[str, int] = {}
+    segments: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    for row in rows:
+        idx = colours.setdefault(str(row.get("series", "")), len(colours))
+        segments.setdefault((idx, row.get("segment_id", 1)), []).append(row)
+    return [(idx, group) for (idx, _), group in segments.items()]
+
+
 def render_verification_overlay(
     image_rgb: np.ndarray,
     calibration: AxisCalibration,
@@ -1427,10 +1430,11 @@ def render_verification_overlay(
     pixel_points: Sequence[dict[str, Any]] | None = None,
     ribbons: Sequence[dict[str, Any]] | None = None,
     exclude_boxes: Sequence[Sequence[float]] | None = None,
+    intervals: Sequence[dict[str, Any]] | None = None,
 ) -> Path:
     """Render visual QA overlay showing calibration frame, masks, and every extracted datum."""
     height, width = image_rgb.shape[:2]
-    base_rgba = Image.fromarray(image_rgb, mode="RGB").convert("RGBA")
+    base_rgba = Image.fromarray(image_rgb).convert("RGBA")
     tint = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     tdraw = ImageDraw.Draw(tint)
 
@@ -1449,10 +1453,7 @@ def render_verification_overlay(
     # Pre-render translucent ribbon polygons onto RGBA overlay
     ribbon_series: list[tuple[tuple[int, int, int], list[tuple[float, float]], list[tuple[float, float]], list[tuple[float, float]]]] = []
     if ribbons:
-        by_rseries: dict[str, list[dict[str, Any]]] = {}
-        for row in ribbons:
-            by_rseries.setdefault(str(row.get("series", "ribbon")), []).append(row)
-        for s_idx, (_, rows) in enumerate(by_rseries.items()):
+        for s_idx, rows in _overlay_segments(ribbons):
             col = palette_overlay[s_idx % len(palette_overlay)]
             xs = np.asarray([r["x"] for r in rows], dtype=np.float64)
             y_hi = np.asarray([r["y_high"] for r in rows], dtype=np.float64)
@@ -1483,9 +1484,9 @@ def render_verification_overlay(
     # 1. Calibration frame in lime green
     x0, y0, x1, y1 = calibration.plot_box()
     draw.rectangle([x0, y0, x1, y1], outline=(0, 200, 70), width=2)
-    draw.text((x0 + 4, max(2, y0 - 16)), f"Ymax={calibration.y_data_max:g}", fill=(0, 150, 40), font=font)
-    draw.text((x0 + 4, y1 + 3), f"Xmin={calibration.x_data_min:g}, Ymin={calibration.y_data_min:g}", fill=(0, 150, 40), font=font)
-    draw.text((max(2, x1 - 95), y1 + 3), f"Xmax={calibration.x_data_max:g}", fill=(0, 150, 40), font=font)
+    draw.text((x0 + 4, max(2, y0 - 16)), f"Y={calibration.y_data_max:g}", fill=(0, 150, 40), font=font)
+    draw.text((x0 + 4, y1 + 3), f"X={calibration.x_data_min:g}, Y={calibration.y_data_min:g}", fill=(0, 150, 40), font=font)
+    draw.text((max(2, x1 - 95), y1 + 3), f"X={calibration.x_data_max:g}", fill=(0, 150, 40), font=font)
 
     # 2. Ribbons (upper, lower, and center envelopes)
     for col, upper_pts, mid_pts, lower_pts in ribbon_series:
@@ -1502,10 +1503,7 @@ def render_verification_overlay(
 
     # 3. Curves
     if curves:
-        by_series: dict[str, list[dict[str, Any]]] = {}
-        for row in curves:
-            by_series.setdefault(str(row.get("series", "curve")), []).append(row)
-        for s_idx, (_, rows) in enumerate(by_series.items()):
+        for s_idx, rows in _overlay_segments(curves):
             col = palette_overlay[s_idx % len(palette_overlay)]
             xs = np.asarray([r["x"] for r in rows], dtype=np.float64)
             ys = np.asarray([r["y"] for r in rows], dtype=np.float64)
@@ -1561,6 +1559,11 @@ def render_verification_overlay(
                 draw.line([(px - 4, pt["err_top_pixel"]), (px + 4, pt["err_top_pixel"])], fill=(255, 40, 0), width=2)
             if "err_bottom_pixel" in pt:
                 draw.line([(px - 4, pt["err_bottom_pixel"]), (px + 4, pt["err_bottom_pixel"])], fill=(255, 40, 0), width=2)
+
+    if intervals:
+        from .intervals import draw_intervals
+
+        draw_intervals(draw, intervals)
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)

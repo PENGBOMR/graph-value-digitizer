@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 5 * *"
 
 permissions:
   contents: read
@@ -15,12 +18,13 @@ env:
 
 jobs:
   validate:
+    timeout-minutes: 25
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.11", "3.13"]
+        python-version: ["3.11", "3.13", "3.x"]
 
     steps:
       - name: Checkout repository
@@ -51,4 +55,7 @@ jobs:
         run: python -B -m pytest -v
 
       - name: Verify CLI entry point
-        run: graph-digitizer --help
+        run: |
+          graph-digitizer --version
+          graph-digitizer --help
+          graph-digitizer batch --help

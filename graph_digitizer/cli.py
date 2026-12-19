@@ -16,17 +16,10 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from .core import AxisCalibration, load_image_rgb, write_records_csv
-from .extractors import (
-    crop_region_zoom,
-    digitize_pixel_points,
-    extract_bar_chart,
-    extract_curve_band,
-    extract_multi_curves,
-    extract_scatter_points,
-    prepare_calibration_view,
-    render_verification_overlay,
-)
+from . import __version__
+from .batch import run_batch
+from .jobs import CHART_TYPES, run_chart
+from .extractors import crop_region_zoom, prepare_calibration_view
 from .pdf_extract import crop_pdf_region, extract_pdf_vector_plot, inspect_pdf_figures
 
 
@@ -54,6 +47,7 @@ def _parse_int_list(raw: str | None) -> list[int] | None:
 def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(prog="graph-digitizer", description="Agent-vision PDF & chart data extractor.")
+    parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_ins = sub.add_parser("pdf-inspect", help="Scan PDF for figures, captions, vector plots, and native tables.")
@@ -74,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     p_crop.add_argument("--no-calib", action="store_true")
     p_crop.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
-    p_vec = sub.add_parser("pdf-vector", help="Extract exact vector curves or bars+error bars from a PDF page.")
+    p_vec = sub.add_parser("pdf-vector", help="Extract vector curves or bars+error bars from a PDF page.")
     p_vec.add_argument("pdf", type=Path)
     p_vec.add_argument("--page", type=int, required=True)
     p_vec.add_argument("--rect", type=str, default=None, help="Optional normalized x0,y0,x1,y1")
@@ -98,15 +92,30 @@ def main(argv: list[str] | None = None) -> int:
     p_zoom.add_argument("--grid-step", type=int, default=10)
     p_zoom.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
-    p_ext = sub.add_parser("extract", help="Extract curve, bar, scatter, ribbon, or manual points using a JSON job config.")
+    p_ext = sub.add_parser("extract", help="Extract curves, bars, scatter, ribbons, intervals or points from a JSON job.")
     p_ext.add_argument("image", type=Path)
-    p_ext.add_argument("--type", choices=["curve", "bar", "scatter", "ribbon", "points"], required=True)
-    p_ext.add_argument("--config", type=Path, required=True, help="JSON file with calibration + series_list / pixel_points")
+    p_ext.add_argument("--type", choices=CHART_TYPES, required=True)
+    p_ext.add_argument("--config", type=Path, required=True, help="JSON file with calibration + series_list / pixel_points / pixel_intervals")
     p_ext.add_argument("--out-csv", type=Path, default=None)
     p_ext.add_argument("--verify", type=Path, default=None)
     p_ext.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
+    p_batch = sub.add_parser("batch", help="Run a panel manifest and generate an offline review index.")
+    p_batch.add_argument("manifest", type=Path)
+    p_batch.add_argument("--out-dir", type=Path, required=True)
+    p_batch.add_argument("--json-out", type=Path, default=None)
+
     args = parser.parse_args(argv)
+    try:
+        return _execute(args)
+    except (ValueError, TypeError, KeyError, OSError, OverflowError) as exc:
+        parser.error(str(exc))
+
+
+def _execute(args: argparse.Namespace) -> int:
+    inputs = [getattr(args, k, None) for k in ("config", "image", "pdf", "manifest")]
+    outputs = [getattr(args, k, None) for k in ("out", "verify", "out_csv", "json_out")]
+    _distinct(inputs, outputs)
 
     if args.cmd == "pdf-inspect":
         result: dict[str, Any] = inspect_pdf_figures(
@@ -152,114 +161,31 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.cmd == "extract":
         cfg = json.loads(args.config.read_text(encoding="utf-8-sig"))
-        img = load_image_rgb(args.image)
-        axis = AxisCalibration.from_dict(cfg["calibration"])
-        out_csv = args.out_csv or (Path(cfg["output_csv"]) if cfg.get("output_csv") else None)
-        verify = args.verify or (Path(cfg["verify_image"]) if cfg.get("verify_image") else None)
-        exclude_boxes = cfg.get("exclude_boxes")
-        curves = bars = scatters = ribbons = mpts = None
-        if args.type == "curve":
-            records = extract_multi_curves(
-                img,
-                axis,
-                series_list=cfg["series_list"],
-                roi=cfg.get("roi"),
-                samples=cfg.get("samples", 100),
-                color_space=cfg.get("color_space", "lab"),
-                track_continuity=bool(cfg.get("track_continuity", True)),
-                exclude_boxes=exclude_boxes,
-            )
-            curves = records
-        elif args.type == "bar":
-            records = extract_bar_chart(
-                img,
-                axis,
-                series_list=cfg["series_list"],
-                orientation=cfg.get("orientation", "vertical"),
-                baseline_data=float(cfg.get("baseline_data", 0.0)),
-                detect_error_bars=bool(cfg.get("detect_error_bars", True)),
-                error_bar_color=cfg.get("error_bar_color", (0, 0, 0)),
-                error_bar_tolerance=float(cfg.get("error_bar_tolerance", 85.0)),
-                roi=cfg.get("roi"),
-                min_bar_width=int(cfg.get("min_bar_width", 6)),
-                min_bar_height=int(cfg.get("min_bar_height", 4)),
-                color_space=cfg.get("color_space", "lab"),
-                category_labels=cfg.get("category_labels"),
-                exclude_boxes=exclude_boxes,
-                bar_mode=str(cfg.get("bar_mode", "auto")),
-                require_baseline_anchor=bool(cfg.get("require_baseline_anchor", True)),
-            )
-            bars = records
-        elif args.type == "scatter":
-            records = extract_scatter_points(
-                img,
-                axis,
-                series_list=cfg["series_list"],
-                roi=cfg.get("roi"),
-                min_area=int(cfg.get("min_area", 6)),
-                max_area=int(cfg.get("max_area", 2500)),
-                color_space=cfg.get("color_space", "lab"),
-                detect_error_bars=bool(cfg.get("detect_error_bars", False)),
-                error_bar_color=cfg.get("error_bar_color", (0, 0, 0)),
-                error_bar_tolerance=float(cfg.get("error_bar_tolerance", 85.0)),
-                exclude_boxes=exclude_boxes,
-            )
-            scatters = records
-        elif args.type == "ribbon":
-            records = extract_curve_band(
-                img,
-                axis,
-                series_list=cfg["series_list"],
-                roi=cfg.get("roi"),
-                samples=cfg.get("samples", 100),
-                color_space=cfg.get("color_space", "lab"),
-                track_continuity=bool(cfg.get("track_continuity", True)),
-                exclude_boxes=exclude_boxes,
-                min_band_height=int(cfg.get("min_band_height", 2)),
-            )
-            ribbons = records
-        else:
-            records = digitize_pixel_points(cfg["pixel_points"], axis)
-            mpts = records
-
-        csv_str = None
-        if out_csv:
-            skip_keys = {"bar_box", "err_top_pixel", "err_bottom_pixel", "err_left_pixel", "err_right_pixel"}
-            clean_rows = [{k: v for k, v in r.items() if k not in skip_keys} for r in records]
-            csv_str = str(write_records_csv(clean_rows, out_csv).resolve())
-        verify_str = (
-            str(
-                render_verification_overlay(
-                    img,
-                    axis,
-                    verify,
-                    curves=curves,
-                    bars=bars,
-                    scatters=scatters,
-                    pixel_points=mpts,
-                    ribbons=ribbons,
-                    exclude_boxes=exclude_boxes,
-                ).resolve()
-            )
-            if verify
-            else None
-        )
-        result = {
-            "chart_type": args.type,
-            "record_count": len(records),
-            "output_csv": csv_str,
-            "verify_image": verify_str,
-            "records": records,
-        }
+        if not isinstance(cfg, dict):
+            raise ValueError("Job config must be a JSON object")
+        out_csv = args.out_csv or cfg.get("output_csv")
+        verify = args.verify or cfg.get("verify_image")
+        _distinct(inputs, [out_csv, verify, args.json_out])
+        result = run_chart(args.image, args.type, cfg, output_csv=out_csv, verify_image=verify)
+    elif args.cmd == "batch":
+        if args.json_out and args.json_out.resolve().is_relative_to(args.out_dir.resolve()):
+            raise ValueError("Use the automatic summary.json in the batch folder or --json-out outside it")
+        result = run_batch(args.manifest, args.out_dir)
     else:  # pragma: no cover
         parser.error(f"Unknown command: {args.cmd}")
 
-    json_text = json.dumps(result, ensure_ascii=False, indent=2)
+    json_text = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json_text, encoding="utf-8")
     print(json_text)
-    return 0
+    return 1 if args.cmd == "batch" and not result["success"] else 0
+
+
+def _distinct(inputs, outputs) -> None:
+    paths = [Path(p).resolve() for p in inputs + outputs if p is not None]
+    if len(set(paths)) != len(paths):
+        raise ValueError("Each input and output must have a separate path")
 
 
 if __name__ == "__main__":

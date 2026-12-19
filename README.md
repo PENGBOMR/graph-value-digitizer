@@ -1,23 +1,17 @@
-# Graph Value Digitizer (V0.3)
+# Graph Value Digitizer 0.4
 
-> 让具备原生视觉能力的 AI Agent 直接从学术论文 PDF 和二维图表中提取可靠数据：融合 **PDF 矢量零误差直提（含中英文图注、三线表、对数轴、水平/黑白描边柱状图与贝塞尔曲线）**、**原生视觉像素标尺/放大镜标定**、**多曲线/置信阴影带/描边柱状图+误差棒/散点/箱线图提取**、**图例遮罩排除**与**强制视觉复核叠加图**，无需调用外部 GetData Graph Digitizer 或 WebPlotDigitizer 软件。
->
-> *PDF & 2-D scientific chart value digitizer for native-vision AI agents (vector PDF extraction, pixel-ruler calibration, CLI, MCP, and Agent Skill).*
+从论文 PDF 和二维图表提取数据，导出 CSV、JSON 和叠加在原图上的复核标记。支持中文、英文图注与表格、曲线、阴影带、散点、横竖柱图、误差棒、箱线图和森林图。
 
----
+*Digitize scientific plots and PDF tables locally with calibrated coordinates, reproducible batch jobs and visual checks.*
 
-## 为什么不用盲猜，也不用外挂外部软件
+## 这一版改了什么
 
-直接让大模型看原图报数字，容易出现 5%–20% 偏差甚至编造中间点；手点 GetData / WebPlotDigitizer 在批量读论文时又过于耗时。`graph-value-digitizer` 把**Agent 原生视觉负责语义理解**与**本地确定性矢量/像素计算**分成两层：
+- **坐标轴**。每条轴可以用两个以上的刻度拟合，另留刻度独立核对。输出逐刻度的像素偏差，默认最大允许偏差为 2 像素。PDF 矢量图会检查常见的科学计数倍率、偏移量及两侧坐标轴。遇到冲突的双轴就停止自动换算。
+- **缺失读数**。曲线和阴影带默认保留断点，排除区内不补点。反向轴的误差上下限按数值排序。单侧区间只记录可见端。点读和区间模式还给出读数移动 1 像素的数值范围，方便判断应保留几位小数。
+- **批量处理**。同一份清单可以混合 PDF 矢量图、指定页面裁切图和图片。每个子图保存参数、来源、结果和复核图，离线网页集中显示缺图、漏组和数量不符的情况。单图失败后继续处理下一张。
+- **复核要求**。拟合优度不能判断刻度倍率、单位或图例是否读对。矢量路径也会有排版和坐标换算误差。生成复核图后仍需对照原图检查。
 
-1. **中英文论文 PDF 自动发现与三线表抽取**：自动识别英文（`Figure 1`、`Fig. 2a`、`Extended Data Fig. 1`、Wiley 宽字距 `FI G U R E 3`、`Table 1`）与中文期刊图注（`图1`、`图 2`、`图２`、`附图1`、`表1`、`表１`、`附表1`、`续表1`），过滤正文引用句（如 `Figure 5 demonstrates...`、`图1中看出...`），高分辨率裁切图表并自动兼容三线表导出 CSV。
-2. **现代矢量 PDF 零误差直提（优先快路径）**：针对 matplotlib、R ggplot2、Origin、Illustrator、CorelDraw 导出的矢量 PDF，直接读取矢量坐标轴（含填充细矩形轴线与断轴拼接）、刻度文字（支持科学计数法 `10^n`/`10⁻²`/`10³`、千分位、`%` 及矢量负号；线性回归失败时自动验证 `log10` 对数轴拟合 $R^2 \ge 0.995$）、垂直与水平柱状图（含彩色/黑色/灰色/白色描边柱）、短柱与复合 T 形帽/彩色/填充胶囊误差棒、直线与三次贝塞尔曲线、单色曲线（自动过滤淡色知网水印），并支持混合柱+折线面板联合导出。
-3. **Agent 原生视觉像素标尺与 4× 放大镜（扫描件 / 光栅图 / 复杂图路径）**：自动检测绘图区（含开放 L 形坐标轴）与前景主色板，输出带绝对像素网格的 `*_calib.png` 和局部 `4×` 放大图；Agent 看图即可读出 ±0.5–1 px 级刻度与图例对应关系。
-4. **多图型确定性提取 + 图例遮罩 + 强制视觉复核**：支持 `exclude_boxes` 屏蔽图内图例与 `R²/p` 标注，支持描边白/灰柱状图（`bar_mode`）、置信区间/标准差阴影带（`ribbon`）、多曲线、散点图与带 `group`/`stat` 标签的箱线图点读换算（`points`）。每次提取均可生成 `*_verify.png` 叠加复核图，确认严丝合缝后再交付 CSV/JSON。
-
----
-
-## 支持的提取能力（10 个 MCP 工具 / 6 个 CLI 子命令）
+## 支持的提取能力（12 个 MCP 工具，7 个 CLI 子命令）
 
 所有 CLI 子命令均内置 Windows UTF-8 控制台安全输出，并支持 `--json-out <path>` 将完整 UTF-8 JSON 结果写入文件。
 
@@ -25,12 +19,14 @@
 |---|---|---|---|
 | 整篇论文 PDF 扫描中英文图表与三线表 | `pdf_inspect_figures` | `pdf-inspect` | 高清图裁切 PNG、整页预览、中英文图注清单、表格 CSV |
 | 多面板子图（Panel a/b/c）超清裁切 | `pdf_crop_panel` | `pdf-crop` | 350 DPI 子图 PNG + 自动附带标定网格图 `*_calib.png` |
-| 现代矢量 PDF 曲线 / 柱状图+误差棒直提 | `pdf_extract_vector_plot` | `pdf-vector` | 精确 CSV（混合面板含 `element_type`）+ 线性/对数拟合 $R^2$ + `*_verify.png` |
+| 现代矢量 PDF 曲线 / 柱状图+误差棒直提 | `pdf_extract_vector_plot` | `pdf-vector` | CSV（混合面板含 `element_type`）+ 线性/对数拟合 $R^2$ + `*_verify.png` |
 | 光栅图生成标定标尺与色板图 | `chart_calibration_view` | `calib-view` | 带像素坐标网格、自动轴框与 RGB 色板的参考图 |
 | 局部 4× 像素放大镜 | `chart_zoom_region` | `zoom` | 带原图绝对像素坐标的 4× 细网格放大图 |
 | 多曲线、柱状图+误差棒、散点图、置信阴影带 | `extract_chart_series` | `extract --type curve\|bar\|scatter\|ribbon` | 结构化 CSV/JSON + 含 `EXCL` 遮罩标记的 `*_verify.png` |
-| 任意像素点精密换算（箱线图/黑白重叠图） | `digitize_agent_points` | `extract --type points` | 保留 `group`/`stat` 标签的 CSV/JSON + 十字准星复核图 |
-| V0.1 兼容基础工具与可选桌面界面 | `image_info`、`extract_graph_data`、`export_graph_data` | `run_gui.py`（需 `.[gui]`） | 与旧版 100% 兼容 |
+| 任意像素点换算（箱线图/黑白重叠图） | `digitize_agent_points` | `extract --type points` | 保留 `group`/`stat` 标签的 CSV/JSON + 十字准星复核图 |
+| 森林图与不对称区间 | `digitize_agent_intervals` | `extract --type interval` | 自动识别同色实心标记和双端帽，也可手动指定中心和任一可见端点 |
+| 多图批量提取 | `digitize_batch` | `batch` | 各图数据、参数、失败原因和离线复核页 |
+| V0.1 兼容基础工具与可选桌面界面 | `image_info`、`extract_graph_data`、`export_graph_data` | `run_gui.py`（需 `.[gui]`） | 保留旧版调用方式 |
 
 ---
 
@@ -65,13 +61,13 @@ python -m pip install -e ".[gui]"
 
 ### 方式一：配合 Agent Skill + CLI（零 MCP 配置，推荐）
 
-直接把仓库根目录的 [SKILL.md](./SKILL.md) 放入 Codex、Antigravity 或 Claude Code 的技能目录，让 Agent 按 5 步规范调用 `graph-digitizer`（或 `python -m graph_digitizer.cli`）并用原生视觉看图复核：
+将整个仓库放在技能目录下的 `graph-value-digitizer` 文件夹中，保留 [SKILL.md](./SKILL.md)、`references` 和 `graph_digitizer`。先在仓库目录运行 `python -B -m graph_digitizer.cli --version` 核对版本。已安装命令行工具时也可运行 `graph-digitizer --version`。
 
 ```bash
 # 1. 扫描论文 PDF（支持中英文图注与三线表），保存结构化 JSON 清单
 graph-digitizer pdf-inspect paper.pdf --out-dir ./work --dpi 300 --json-out ./work/inspect.json
 
-# 2. 矢量 PDF 图优先尝试零误差矢量直提（自动支持对数轴、水平柱、白色描边柱与贝塞尔曲线）
+# 2. 优先读取 PDF 矢量路径（自动支持对数轴、水平柱、白色描边柱与贝塞尔曲线）
 graph-digitizer pdf-vector paper.pdf --page 2 --rect 0.08,0.10,0.92,0.52 \
   --out-csv ./work/fig2.csv --verify ./work/fig2_verify.png --json-out ./work/fig2_vec.json
 
@@ -81,80 +77,20 @@ graph-digitizer calib-view ./work/page_02_fig_01.png --out ./work/fig2_calib.png
 # 4. 对刻度或箱线图关键点做 4x 放大读数
 graph-digitizer zoom ./work/page_02_fig_01.png --box 40,420,140,520 --out ./work/origin_zoom.png
 
-# 5. 执行提取并生成复核图（--type 支持 curve | bar | scatter | ribbon | points）
+# 5. 执行提取并生成复核图（--type 支持 curve | bar | scatter | ribbon | points | interval）
 graph-digitizer extract ./work/page_02_fig_01.png --type bar --config job.json \
   --out-csv ./work/fig2_bars.csv --verify ./work/fig2_verify.png
 ```
 
-#### V0.3 `job.json` 配置示例
+#### 选择配置
 
-**示例 A：带图例遮罩（`exclude_boxes`）与白色描边柱状图（`--type bar`）**
+[单图示例](references/chart-jobs.md)包含多刻度校准、曲线断点、阴影带、描边柱、箱线图与森林图配置。[批量示例](references/batch.md)说明如何混合处理图片和 PDF。图中读到的数字应保留来源页码、图号、单位和区间定义。
 
-```json
-{
-  "calibration": {
-    "x_ticks": [[120, 0], [820, 100]],
-    "y_ticks": [[540, 0], [90, 80]],
-    "x_scale": "linear",
-    "y_scale": "linear"
-  },
-  "orientation": "vertical",
-  "baseline_data": 0.0,
-  "detect_error_bars": true,
-  "require_baseline_anchor": true,
-  "exclude_boxes": [[560, 95, 810, 185]],
-  "series_list": [
-    {"name": "Control", "color": [255, 255, 255], "bar_mode": "outlined", "tolerance": 25},
-    {"name": "Warming", "color": [214, 39, 40], "bar_mode": "filled", "tolerance": 25}
-  ],
-  "category_labels": ["Forest", "Grassland", "Wetland"]
-}
+```bash
+graph-digitizer batch panels.json --out-dir review
 ```
 
-**示例 B：95% 置信区间 / SD 阴影带提取（`--type ribbon`）**
-
-```json
-{
-  "calibration": {
-    "x_ticks": [[110, 2000], [860, 2020]],
-    "y_ticks": [[520, -2.0], [80, 4.0]],
-    "x_scale": "linear",
-    "y_scale": "linear"
-  },
-  "samples": 80,
-  "min_band_height": 2,
-  "exclude_boxes": [[130, 90, 340, 155]],
-  "series_list": [
-    {
-      "name": "95% CI",
-      "color": [185, 195, 205],
-      "tolerance": 22,
-      "line_color": [35, 35, 35],
-      "line_tolerance": 25
-    }
-  ]
-}
-```
-
-**示例 C：箱线图五数点读换算（`--type points`，CSV 保留 `group` 与 `stat` 列）**
-
-```json
-{
-  "calibration": {
-    "x_ticks": [[120, 1], [680, 3]],
-    "y_ticks": [[520, 0], [80, 100]],
-    "x_scale": "linear",
-    "y_scale": "linear"
-  },
-  "pixel_points": [
-    {"label": "CK_min", "group": "Control", "stat": "min", "x_pixel": 210, "y_pixel": 432},
-    {"label": "CK_q1", "group": "Control", "stat": "q1", "x_pixel": 210, "y_pixel": 365},
-    {"label": "CK_med", "group": "Control", "stat": "median", "x_pixel": 210, "y_pixel": 310},
-    {"label": "CK_q3", "group": "Control", "stat": "q3", "x_pixel": 210, "y_pixel": 248},
-    {"label": "CK_max", "group": "Control", "stat": "max", "x_pixel": 210, "y_pixel": 175}
-  ]
-}
-```
+打开 `review/review.html`，逐图核对刻度、颜色、掩膜、数据点和端帽。`summary.json` 列出每张图的结果。每个子目录保留该图的 `result.json`，有读数时同时保存 `data.csv` 和 `verify.png`。批量命令退出码 1 表示存在未成功提取的图，2 表示命令或清单格式错误。单图命令请检查 JSON 的 `success` 和 `warnings`。
 
 ### 方式二：作为本地 MCP Server 接入 Codex / Antigravity / Cursor
 
@@ -164,7 +100,7 @@ MCP Server 使用 stdio 通信，无需监听网络端口：
 python -m graph_digitizer.mcp_server
 ```
 
-参考 [codex_config.example.toml](./codex_config.example.toml) 或 [mcp_config.example.json](./mcp_config.example.json) 填入本机虚拟环境 Python 与项目路径后，客户端将自动挂载全部 10 个工具。更多架构细节见 [docs/ARCHITECTURE_ZH.md](./docs/ARCHITECTURE_ZH.md)。
+参考 [codex_config.example.toml](./codex_config.example.toml) 或 [mcp_config.example.json](./mcp_config.example.json) 填入本机虚拟环境 Python 与项目路径后，客户端将自动挂载全部 12 个工具。更多架构细节见 [docs/ARCHITECTURE_ZH.md](./docs/ARCHITECTURE_ZH.md)。
 
 ### 方式三：可选 PySide6 桌面界面
 
@@ -178,15 +114,14 @@ python run_gui.py
 
 ---
 
-## 诚实边界
+## 结果怎么看
 
-- **矢量直提依赖 PDF 自身矢量与文本结构**：仅当 PDF 含真实矢量路径且线性或 `log10` 刻度回归满足 $R^2 \ge 0.995$ 时返回成功；遇到扫描件、刻度被转曲为轮廓字形（无可选文本）或复杂布局时，会明确返回 `success: false` 并交由 Agent 视觉标定流程处理，绝不猜测。
-- **视觉复核不可省略**：无论矢量提取还是光栅提取，都必须由 Agent（或人工）检查 `*_verify.png` 叠加图确认标定框、`EXCL` 遮罩区、曲线、阴影带、柱顶与误差棒完全贴合原图后再纳入科研统计。
-- **双 Y 轴与复杂黑白重叠图**：双 Y 轴图表需分左轴、右轴各提取一次后合并；多组同色仅靠空心/实心形状区分或箱线图优先使用 `zoom` + `--type points`（`digitize_agent_points`）由视觉逐点读出像素坐标再由脚本精确换算。
+- **区间定义**。图注没有说明时，保留可见端点，不猜测是标准差、标准误或置信区间。箱线图的须端不一定是最小值或最大值。阴影带中点不等于研究报告的均值。
+- **数据来源**。曲线采样点数不能当作研究样本量。旧版单曲线工具 `extract_graph_data` 会跨断点插值，提取有缺口的曲线请用 `extract_chart_series` 或 `extract --type curve`。
+- **视觉复核**。两个刻度总能定义一条直线，不能据此确认比例尺。扫描图、无文字刻度、断轴或多轴图需按子图和坐标轴分别校准，不能确认的数据留空。
+- **升级兼容**。保留原有 6 个子命令和 10 个 MCP 工具。新版会拒绝重复或不一致的刻度、拼错的图形选项和落在排除区内的手动标点。断线输出可能少于指定采样数，分段时会增加 `segment_id` 列。
 
----
-
-## 测试与仓库门禁
+## 测试
 
 ```bash
 # 仓库卫生检查（Python 语法、零 .pyc、零提交 PDF、零本机个人路径）
@@ -199,7 +134,7 @@ python -B -m pytest -v
 graph-digitizer --help
 ```
 
-GitHub Actions（[`.github/workflows/validate.yml`](./.github/workflows/validate.yml)）在 `ubuntu-latest` 和 `windows-latest` 的 Python 3.11 / 3.13 矩阵上自动执行无头依赖安装、卫生检查、pytest 与 CLI 校验。
+GitHub Actions（[`.github/workflows/validate.yml`](./.github/workflows/validate.yml)）在 `ubuntu-latest` 和 `windows-latest` 的 Python 3.11、3.13 和最新稳定版 Python 3 上安装依赖，运行数值测试并检查命令行入口。每月定时重测，便于发现依赖升级造成的变化。
 
 ---
 
