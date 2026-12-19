@@ -26,6 +26,7 @@ from .core import (
 from .extractors import crop_region_zoom, prepare_calibration_view, render_verification_overlay
 from .jobs import run_chart
 from .batch import run_batch
+from .compare import compare_readings
 from .receipts import verify_run
 from .pdf_extract import crop_pdf_region, extract_pdf_vector_plot, inspect_pdf_figures
 
@@ -404,6 +405,24 @@ if FastMCP is not None:
         and read each panel's warnings before using any results. Failures are isolated by panel.
         """
         return run_batch(manifest_path, output_dir, reuse_from=reuse_from)
+
+    @mcp.tool()
+    def compare_digitized_readings(
+        readings_csv: str,
+        reference_csv: str,
+        config: dict[str, Any],
+        output_csv: str | None = None,
+        report_html: str | None = None,
+    ) -> dict[str, Any]:
+        """Compare a readings CSV with an independent reference by exact key columns.
+        Supply keys mapping reading IDs to reference IDs and a values list of objects with
+        read, reference, unit and abs_tol, plus optional rel_tol. For matrix and heatmap
+        exports set status_column to status. No matching by nearest value or row position.
+        Inspect missing keys and out-of-tolerance differences. Inputs remain unchanged.
+        """
+        return compare_readings(
+            readings_csv, reference_csv, config, output_csv=output_csv, report_html=report_html
+        )
 
     @mcp.tool()
     def verify_digitization_run(directory: str, manifest_path: str | None = None) -> dict[str, Any]:

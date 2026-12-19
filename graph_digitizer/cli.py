@@ -18,6 +18,7 @@ from typing import Any
 
 from . import __version__
 from .batch import run_batch
+from .compare import compare_readings
 from .receipts import load_json, verify_run
 from .jobs import CHART_TYPES, run_chart
 from .extractors import crop_region_zoom, prepare_calibration_view
@@ -124,6 +125,16 @@ def main(argv: list[str] | None = None) -> int:
     p_ext.add_argument("--verify", type=Path, default=None)
     p_ext.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
 
+    p_compare = sub.add_parser(
+        "compare", help="Compare digitized CSV rows to a reference CSV using explicit identifiers and units."
+    )
+    p_compare.add_argument("readings", type=Path)
+    p_compare.add_argument("reference", type=Path)
+    p_compare.add_argument("--config", type=Path, required=True, help="JSON with keys and values to check")
+    p_compare.add_argument("--out-csv", type=Path, help="Full comparison table")
+    p_compare.add_argument("--html", type=Path, help="Standalone comparison report")
+    p_compare.add_argument("--json-out", type=Path, default=None, help="Write UTF-8 JSON output to file")
+
     p_batch = sub.add_parser("batch", help="Run a panel manifest and generate an offline review index.")
     p_batch.add_argument("manifest", type=Path)
     p_batch.add_argument("--out-dir", type=Path, required=True)
@@ -148,8 +159,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _execute(args: argparse.Namespace) -> int:
-    inputs = [getattr(args, k, None) for k in ("config", "image", "pdf", "manifest")]
-    outputs = [getattr(args, k, None) for k in ("out", "verify", "out_csv", "json_out")]
+    inputs = [getattr(args, k, None) for k in ("config", "image", "pdf", "manifest", "readings", "reference")]
+    outputs = [getattr(args, k, None) for k in ("out", "verify", "out_csv", "json_out", "html")]
     _distinct(inputs, outputs)
 
     if args.cmd == "pdf-inspect":
@@ -210,6 +221,10 @@ def _execute(args: argparse.Namespace) -> int:
         verify = args.verify or cfg.get("verify_image")
         _distinct(inputs, [out_csv, verify, args.json_out])
         result = run_chart(args.image, args.type, cfg, output_csv=out_csv, verify_image=verify)
+    elif args.cmd == "compare":
+        result = compare_readings(
+            args.readings, args.reference, load_json(args.config), output_csv=args.out_csv, report_html=args.html
+        )
     elif args.cmd == "batch":
         if args.json_out and args.json_out.resolve().is_relative_to(args.out_dir.resolve()):
             raise ValueError("Use the automatic summary.json in the batch folder or --json-out outside it")
@@ -234,7 +249,7 @@ def _execute(args: argparse.Namespace) -> int:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json_text, encoding="utf-8")
     print(json_text)
-    strict = args.cmd in {"batch", "verify-run"} or getattr(args, "strict", False)
+    strict = args.cmd in {"batch", "verify-run", "compare"} or getattr(args, "strict", False)
     return 1 if strict and not result["success"] else 0
 
 
@@ -252,7 +267,9 @@ def _protect_inputs(args: argparse.Namespace) -> None:
 
 def _distinct(inputs, outputs) -> None:
     paths = [Path(p).resolve() for p in inputs + outputs if p is not None]
-    if len(set(paths)) != len(paths):
+    if len(set(paths)) != len(paths) or any(
+        a.exists() and b.exists() and a.samefile(b) for i, a in enumerate(paths) for b in paths[i + 1:]
+    ):
         raise ValueError("Each input and output must have a separate path")
 
 

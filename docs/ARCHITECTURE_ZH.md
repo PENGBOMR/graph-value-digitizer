@@ -23,14 +23,15 @@
 - `graph_digitizer/intervals.py` 处理区间中心与端帽，区分缺失端点、正反轴和对数轴。
 - `graph_digitizer/review_page.py` 按 CSV 的行序计算图上坐标，将数据与本地 `review/` 下的页面、样式和交互代码一起写入离线复核页。
 - `graph_digitizer/receipts.py` 记录每张图的输入和结果，检查是否可以沿用上次读数。`bar_edges.py` 测量柱状图的边线和误差端帽。
+- `graph_digitizer/compare.py` 按编号和组名核对两个 CSV 表格。`comparison_page.py` 生成离线核对报告。
 - `graph_digitizer/batch.py` 按清单逐图提取，生成本地复核页并保留失败记录。
 - `graph_digitizer/cli.py`：命令行入口（`graph-digitizer` / `python -m graph_digitizer.cli`），内置 Windows UTF-8 控制台安全配置、BOM 兼容 JSON 读取与全子命令 `--json-out` 输出。
-- `graph_digitizer/mcp_server.py`：stdio 本地 MCP Server，提供 14 个工具并保留 V0.1/V0.2 接口。
+- `graph_digitizer/mcp_server.py`：stdio 本地 MCP Server，提供 15 个工具并保留 V0.1/V0.2 接口。
 - `graph_digitizer/gui.py`：可选的 PySide6 桌面交互界面，采用延迟导入保护；未安装 `.[gui]` 时仅在启动 GUI 或访问 Qt 类时抛出清晰 `ImportError`，不影响核心包、CLI 和 MCP Server 导入运行。
 - `SKILL.md`：面向多模态 Agent 的 任务入口，`references/` 存放配置和批量提取说明。
 - `tests/`：纯合成数据回归测试套件与标准库仓库体检脚本 `tests/check_repo_hygiene.py`。
 
-## 3. 14 个 MCP 工具与 8 个 CLI 子命令对照
+## 3. 15 个 MCP 工具与 9 个 CLI 子命令对照
 
 | 阶段 | MCP 工具 | CLI 子命令 | 主要参数 / 能力 |
 |---|---|---|---|
@@ -44,6 +45,7 @@
 | 多图型光栅提取 | `extract_chart_series` | `extract --type curve\|bar\|scatter\|ribbon` | `--config`、`--out-csv`、`--verify`、`--json-out`；支持 `exclude_boxes`、`bar_mode`、`require_baseline_anchor` |
 | 视觉点读换算 | `digitize_agent_points` | `extract --type points` | `--config`、`--out-csv`、`--verify`、`--json-out`；保留 `group`/`stat` 标签并支持 `exclude_boxes` |
 | 森林图与区间 | `digitize_agent_intervals` | `extract --type interval` | [参数与示例](../references/chart-jobs.md) |
+| 核对已提取的读数 | `compare_digitized_readings` | `compare` | [参考表、单位和容差](../references/reference-checks.md) |
 | 批次检查 | `verify_digitization_run` | `verify-run` | 文件完整性与输入比对 |
 | 多图提取 | `digitize_batch` | `batch` | [批量清单](../references/batch.md) |
 | V0.1 兼容 | `image_info` / `extract_graph_data` / `export_graph_data` | — | 保持 V0.1 参数和返回结构向后兼容 |

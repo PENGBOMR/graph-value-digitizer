@@ -1,10 +1,20 @@
-# Graph Value Digitizer 0.9
+# Graph Value Digitizer 0.10
 
 从论文 PDF 和二维图表提取数据，导出 CSV、JSON 和叠加在原图上的复核标记。支持中文、英文图注与表格、曲线、阴影带、散点、横竖柱图、误差棒、箱线图、森林图和热图。
 
 *Digitize scientific plots and PDF tables locally with calibrated coordinates, reproducible batch jobs and visual checks.*
 
-[安装](#快速安装) · [命令和工具](#命令和工具) · [单图配置](references/chart-jobs.md) · [PDF 矢量图](references/vector-jobs.md) · [热图配置](references/grid-jobs.md) · [批量提取与复核](references/batch.md)
+[安装](#快速安装) · [命令和工具](#命令和工具) · [单图配置](references/chart-jobs.md) · [PDF 矢量图](references/vector-jobs.md) · [热图配置](references/grid-jobs.md) · [源表核对](references/reference-checks.md) · [批量提取与复核](references/batch.md)
+
+## 0.10 的新功能
+
+用 `compare` 按组名和编号逐项核对读数与参考表。程序保留两边的原值和行号，分开列出超差、缺行、无法解析的读数及已确认的缺失项。每个变量单独设置单位和容差，分别报告平均绝对差与最大绝对差。不要把误差线长度与上端点直接比较。
+
+```bash
+graph-digitizer compare readings.csv reference.csv --config check.json --out-csv differences.csv --html comparison.html --json-out comparison.json
+```
+
+[配置示例](references/reference-checks.md)说明如何匹配站点和处理组、指定不同列名并核对热图。报告支持中文和英文。核对不会修改原读数。
 
 ## 0.9 的新功能
 
@@ -45,7 +55,7 @@
 
 ## 命令和工具
 
-14 个 MCP 工具和 8 个命令行子命令提供以下操作。
+15 个 MCP 工具和 9 个命令行子命令提供以下操作。
 
 所有 CLI 子命令均内置 Windows UTF-8 控制台安全输出，并支持 `--json-out <path>` 将完整 UTF-8 JSON 结果写入文件。
 
@@ -63,6 +73,7 @@
 | 多曲线、柱状图+误差棒、散点图、置信阴影带 | `extract_chart_series` | `extract --type curve\|bar\|scatter\|ribbon` | 结构化 CSV/JSON + 含 `EXCL` 遮罩标记的 `*_verify.png` |
 | 任意像素点换算（箱线图/黑白重叠图） | `digitize_agent_points` | `extract --type points` | 保留 `group`/`stat` 标签的 CSV/JSON + 十字准星复核图 |
 | 森林图与不对称区间 | `digitize_agent_intervals` | `extract --type interval` | 自动识别同色实心标记和双端帽，也可手动指定中心和任一可见端点 |
+| 与独立参考表逐行核对 | `compare_digitized_readings` | `compare` | 逐行差值、分项汇总、超差和缺失记录、离线报告 |
 | 复查批次 | `verify_digitization_run` | `verify-run` | 文件变动、缺失项和输入核对结果 |
 | 多图批量提取 | `digitize_batch` | `batch` | 各图数据、参数、失败原因和离线复核页 |
 | V0.1 兼容基础工具与可选桌面界面 | `image_info`、`extract_graph_data`、`export_graph_data` | `run_gui.py`（需 `.[gui]`） | 保留旧版调用方式 |
@@ -146,7 +157,7 @@ MCP Server 使用 stdio 通信，无需监听网络端口：
 python -m graph_digitizer.mcp_server
 ```
 
-参考 [codex_config.example.toml](./codex_config.example.toml) 或 [mcp_config.example.json](./mcp_config.example.json) 填入本机虚拟环境 Python 与项目路径后，客户端将自动挂载全部 14 个工具。更多架构细节见 [docs/ARCHITECTURE_ZH.md](./docs/ARCHITECTURE_ZH.md)。
+参考 [codex_config.example.toml](./codex_config.example.toml) 或 [mcp_config.example.json](./mcp_config.example.json) 填入本机虚拟环境 Python 与项目路径后，客户端将自动挂载全部 15 个工具。更多架构细节见 [docs/ARCHITECTURE_ZH.md](./docs/ARCHITECTURE_ZH.md)。
 
 ### 方式三：可选 PySide6 桌面界面
 

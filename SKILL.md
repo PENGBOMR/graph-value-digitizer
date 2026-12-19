@@ -3,9 +3,9 @@ name: graph-value-digitizer
 description: >-
   Extract calibrated data from scientific PDF figures, image plots, or native PDF tables.
   Use for curves, bands, bars, error bars, scatter plots, box plots, forest plots, heatmaps, numeric grids,
-  and repeatable multi-panel digitization with CSV, JSON and review overlays.
+  multi-panel digitization, CSV reference checks, JSON and review overlays.
   Supports English and Chinese captions. 论文图表提数、曲线数字化、柱状图与误差棒、
-  森林图、箱线图、置信带、散点提数、热图数字、色标估读、批量提取、Meta 分析图表读数、GetData、WebPlotDigitizer。
+  森林图、箱线图、置信带、散点提数、热图数字、色标估读、批量提取、源表核对、读数误差、Meta 分析图表读数、GetData、WebPlotDigitizer。
 ---
 
 # Graph Value Digitizer
@@ -68,4 +68,5 @@ Choose `curve`, `ribbon`, `bar` or `scatter` for colored geometry (`extract_char
 2. Open each verification image alongside its source. Check reference ticks, axis direction, masks, legend colors, bar ends, interval caps, and the first, middle and last visible values of each series. Check a non-reference tick or printed value independently where available. For tables compare headers and cells with the page. For grids inspect the row and column order, the legend, cell statuses and read_count.
 3. Correct bad calibration, colors, crop or masks and inspect again. If a feature remains ambiguous, leave it missing and identify it. Do not infer a missing error bound, convert a whisker to an extreme, or treat a band's geometric centre as the reported mean.
 4. For a batch, open `review.html` with all numbered folders beside it. Switch between original and overlay and locate rows on the plot. Notes and decisions can be saved and imported as a separate review JSON. A successful extraction is still pending until reviewed. Do not mark panels accepted on behalf of a user who asked to review them personally.
-5. Deliver CSV, JSON and overlay paths with the source, page, panel, units, method, any unresolved points and the scope of visual checks. Distinguish graphical reading precision from study uncertainty. Round to the precision supported by the chart.
+5. When an independent reference exists, use [reference checks](references/reference-checks.md) after extraction. Match the group identifiers, units and statistic first. Set tolerances from chart resolution or printed precision. Report unmatched groups and discrepancies independently for each variable. Never use reference numbers to choose a label by proximity and then claim independent agreement.
+6. Deliver CSV, JSON and overlay paths with the source, page, panel, units, method, any unresolved points and the scope of visual checks. Distinguish graphical reading precision from study uncertainty. Round to the precision supported by the chart.
