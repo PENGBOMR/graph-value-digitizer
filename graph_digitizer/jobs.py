@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .core import AxisCalibration, calibrate_axes, load_image_rgb, validate_calibration_options, write_records_csv
+from .core import AxisCalibration, calibrate_axes, load_image_rgb, save_image_rgb, validate_calibration_options, write_records_csv
 from .extractors import (
     digitize_pixel_points, extract_bar_chart, extract_curve_band, extract_multi_curves,
     extract_scatter_points, render_verification_overlay,
@@ -137,17 +137,20 @@ def _pixel_sensitivity(axis: AxisCalibration, row: dict, kind: str) -> dict:
 
 
 def run_chart(image_path: str | Path, chart_type: str, config: dict[str, Any], *,
-              output_csv: str | Path | None = None, verify_image: str | Path | None = None) -> dict[str, Any]:
+              output_csv: str | Path | None = None, verify_image: str | Path | None = None,
+              original_image: str | Path | None = None) -> dict[str, Any]:
     """Extract a single panel. Only explicitly supplied output arguments cause writes."""
     kind = chart_type.strip().lower()
     names = _validate_options(config, kind)
     axis, diagnostics = calibrate_axes(config["calibration"])
     source = Path(image_path).resolve()
-    paths = [source] + [Path(p).resolve() for p in (output_csv, verify_image) if p]
+    paths = [source] + [Path(p).resolve() for p in (output_csv, verify_image,original_image) if p]
     if len(paths) != len(set(paths)):
         raise ValueError("Input image, CSV and verification image must be distinct paths")
     img = load_image_rgb(source)
     h, w = img.shape[:2]
+    if original_image:
+        save_image_rgb(img,original_image)
     boxes = config.get("exclude_boxes")
     warnings = []
     for a, info in diagnostics.items():

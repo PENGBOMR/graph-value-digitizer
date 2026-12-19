@@ -20,6 +20,7 @@
 - `graph_digitizer/extractors.py`：像素标尺图、4 倍放大镜、遮罩排除（`exclude_boxes`）、多曲线追踪、垂直/水平及描边柱状图与误差棒、置信带（`extract_curve_band`）、散点图、保留 `group`/`stat` 元数据的点读换算及复核图渲染。
 - `graph_digitizer/jobs.py` 让命令行和 MCP 共用同一套读图、校准、数量核对与输出步骤。
 - `graph_digitizer/intervals.py` 处理区间中心与端帽，区分缺失端点、正反轴和对数轴。
+- `graph_digitizer/review_page.py` 按 CSV 的行序计算图上坐标，将数据与本地 `review/` 下的页面、样式和交互代码一起写入离线复核页。
 - `graph_digitizer/batch.py` 按清单逐图提取，生成本地复核页并保留失败记录。
 - `graph_digitizer/cli.py`：命令行入口（`graph-digitizer` / `python -m graph_digitizer.cli`），内置 Windows UTF-8 控制台安全配置、BOM 兼容 JSON 读取与全子命令 `--json-out` 输出。
 - `graph_digitizer/mcp_server.py`：stdio 本地 MCP Server，提供 12 个工具并保留 V0.1/V0.2 接口。

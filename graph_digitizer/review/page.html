@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="data:,">
+<title>Graph Value Digitizer · 读图复核</title>
+<style>/*STYLE*/</style>
+</head>
+<body>
+<script type="application/json" id="payload">__REVIEW_DATA__</script>
+<noscript><!--STATIC--></noscript>
+<svg xmlns="http://www.w3.org/2000/svg" class="defs" aria-hidden="true">
+ <symbol id="prev" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+ <symbol id="next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+ <symbol id="save" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+ <symbol id="load" viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M4 16v4h16v-4"/></symbol>
+ <symbol id="find" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></symbol>
+ <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+ <symbol id="fit" viewBox="0 0 24 24"><path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5"/></symbol>
+ <symbol id="menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+</svg>
+<header>
+ <div class="inline brand">
+  <button id="drawer" class="icon mobile" aria-label="Panels"><svg><use href="#menu"/></svg></button>
+  <svg class="mark" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="9" fill="#10755f" stroke="none"/><path d="M8 7v21h21" stroke="#bfe5d5"/><path d="m11 21 6-7 5 4 6-9" stroke="white"/><circle cx="17" cy="14" r="2.3" fill="#e9efb3" stroke="none"/><circle cx="28" cy="9" r="2.3" fill="#e9efb3" stroke="none"/></svg>
+  <strong>Graph Value Digitizer</strong><span id="version"></span>
+ </div>
+ <div class="inline actions">
+  <button id="language" class="ghost">EN</button>
+  <button id="import" data-hint="import"><svg><use href="#load"/></svg><span data-i="import"></span></button>
+  <input id="file" type="file" hidden accept=".json,application/json">
+  <button id="saveReview" data-hint="save"><svg><use href="#save"/></svg><span data-i="save"></span></button>
+  <button id="approved" class="primary" data-hint="export"><svg><use href="#check"/></svg><span data-i="export"></span></button>
+ </div>
+</header>
+<div id="shade" hidden></div>
+<div class="layout">
+ <aside id="queue">
+  <div class="navhead">
+   <div class="inline push"><h2 data-i="progress"></h2><strong class="mono" id="count"></strong></div>
+   <progress id="progress" max="1" value="0"></progress>
+   <div id="summary" class="muted"></div>
+   <label class="search"><svg><use href="#find"/></svg><input id="search" type="search" data-placeholder="find"></label>
+   <select id="statusFilter" aria-label="Status">
+    <option value="all" data-i="all"></option>
+    <option value="pending" data-i="pending"></option>
+    <option value="approved" data-i="approved"></option>
+    <option value="revisit" data-i="revisit"></option>
+    <option value="excluded" data-i="excluded"></option>
+    <option value="incomplete" data-i="incomplete"></option>
+   </select>
+  </div>
+  <nav id="panels" aria-label="Panels"></nav>
+  <div class="navfoot" data-i="local"></div>
+ </aside>
+ <main>
+  <div class="intro inline push">
+   <div class="heading"><div class="inline"><span id="serial" class="mono"></span><span class="tag" id="kind"></span><span id="incomplete" class="tag error" data-i="incomplete" hidden></span></div>
+    <h1 id="name"></h1><div id="source" class="muted"></div>
+   </div>
+   <div class="inline paging">
+    <button data-hint="previous" class="icon" id="back"><svg><use href="#prev"/></svg></button>
+    <button data-hint="next" class="icon" id="forward"><svg><use href="#next"/></svg></button>
+   </div>
+  </div>
+  <div class="work">
+   <section id="preview">
+    <div class="toolbar inline push">
+     <div class="choice inline">
+      <button id="plain" data-i="original"></button>
+      <button id="marked" data-i="overlay" aria-pressed="true"></button>
+     </div>
+     <label class="opacity inline"><span data-i="opacity"></span><input id="opacity" type="range" min="0" max="100" value="100"></label>
+     <div class="inline zoom">
+      <button class="icon" id="minus" data-hint="reduce">−</button>
+      <output id="zoomValue" class="mono">100%</output>
+      <button class="icon" id="plus" data-hint="enlarge">+</button>
+      <button class="icon" id="fitButton" data-hint="fit"><svg><use href="#fit"/></svg></button>
+     </div>
+    </div>
+    <div id="viewport" tabindex="0">
+     <div id="canvas" hidden>
+      <img id="original" alt="Original" draggable="false"><img id="overlay" alt="Overlay" draggable="false">
+      <div id="pin" hidden></div>
+     </div>
+     <div id="empty" class="muted" data-i="loading"></div>
+    </div>
+    <div class="readout inline push">
+      <output id="position"></output><span class="muted" id="resolution"></span>
+    </div>
+   </section>
+   <section id="review">
+    <div class="inline push"><h2 data-i="decision"></h2><span class="tag" id="status"></span></div>
+    <p class="guide" data-i="guide"></p>
+    <div id="messages" hidden><ul></ul></div>
+    <div id="decisions">
+     <button data-status="approved" data-i="approved"></button>
+     <button data-status="revisit" data-i="revisit"></button>
+     <button data-status="excluded" data-i="excluded"></button>
+     <button data-status="pending" data-i="pending"></button>
+    </div>
+    <label for="note" data-i="note"></label>
+    <textarea id="note" rows="2" data-placeholder="noteHint"></textarea>
+    <div id="links" class="inline"></div>
+    <details id="details"><summary data-i="details"></summary><dl id="metadata"></dl></details>
+   </section>
+  </div>
+  <section id="records">
+   <div class="tablehead inline push">
+    <div class="inline"><h2 data-i="readings"></h2><span class="mono muted" id="rows"></span></div>
+    <div class="inline">
+     <select id="series" aria-label="Series" hidden></select>
+     <button class="icon" id="earlier" data-hint="earlier"><svg><use href="#prev"/></svg></button>
+     <output id="pageNo" class="mono"></output>
+     <button class="icon" id="later" data-hint="later"><svg><use href="#next"/></svg></button>
+    </div>
+   </div>
+   <div id="scroll"><table><thead></thead><tbody></tbody></table></div>
+   <div class="hint" id="rowHint" data-i="rowHint"></div>
+  </section>
+ </main>
+</div>
+<div id="toast" role="status" hidden></div>
+<script type="text/javascript">/*APP*/</script>
+</body></html>

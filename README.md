@@ -1,8 +1,14 @@
-# Graph Value Digitizer 0.6
+# Graph Value Digitizer 0.7
 
 从论文 PDF 和二维图表提取数据，导出 CSV、JSON 和叠加在原图上的复核标记。支持中文、英文图注与表格、曲线、阴影带、散点、横竖柱图、误差棒、箱线图和森林图。
 
 *Digitize scientific plots and PDF tables locally with calibrated coordinates, reproducible batch jobs and visual checks.*
+
+## 0.7 的新功能
+
+批次目录内的 `review.html` 是中英文复核页。用浏览器打开，原图、标记图和数据表都从本机读取。点击数据行会标出原图位置，点击图上的标记也能找回对应行。可以按住空格暂看原图，放大后拖动查看细节。
+
+复核结论按子图保存。点击保存记录会下载 JSON，下一次从同一批次导入。只有标为已确认的子图才会进入合并 CSV。提取不全的子图不能确认，原始数据和复核图保留。移动或复制结果时，请保留整个批次目录。
 
 ## 0.6 的新功能
 

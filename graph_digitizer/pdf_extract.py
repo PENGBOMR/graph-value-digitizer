@@ -1529,7 +1529,9 @@ def extract_pdf_vector_plot(
                     x_tick_top.append((cx, num, abs(ax_top - ty1)))
             # Left Y-axis labels (strictly left of ax_left & not below ax_bottom so X=0 ticks never bleed into Y)
             if (
-                cx < ax_left - 1.5
+                # Small single-digit labels can be closer to a spine than
+                # the centre-distance cutoff even when the entire glyph is outside.
+                (cx < ax_left - 1.5 or tx1 <= ax_left - .1)
                 and ax_left - 130.0 <= tx1 <= ax_left + 1.5
                 and ax_top - 8.0 <= cy <= ax_bottom + 8.0
                 and ty0 < ax_bottom + 1.0
@@ -1540,7 +1542,7 @@ def extract_pdf_vector_plot(
                     y_cat_raw.append((tx0, ty0, tx1, ty1, text))
             # Right Y-axis labels (fallback)
             if (
-                cx > ax_right + 1.5
+                (cx > ax_right + 1.5 or tx0 >= ax_right + .1)
                 and ax_right - 1.5 <= tx0 <= ax_right + 60.0
                 and ax_top - 8.0 <= cy <= ax_bottom + 8.0
                 and ty0 < ax_bottom + 1.0
@@ -2420,9 +2422,16 @@ def extract_pdf_vector_plot(
             "curve_point_count": len(vec_curves),
             "bars": [
                 {
-                    k: b[k]
+                    **{
+                        "center_pixel": b["y_pt"]*panel.scale-panel.pixels.y0 if b["orientation"]=="horizontal"
+                                    else b["x_pt"]*panel.scale-panel.pixels.x0,
+                        "tip_pixel": b["tip_x_pt"]*panel.scale-panel.pixels.x0 if b["orientation"]=="horizontal"
+                                    else b["tip_y_pt"]*panel.scale-panel.pixels.y0,
+                        "orientation":b["orientation"],
+                    },
+                    **{k: b[k]
                     for k in ("category", "series", "color_rgb", "value", "err_low", "err_high", "err_minus", "err_plus")
-                    if k in b
+                    if k in b}
                 }
                 for b in vec_bars
             ],

@@ -31,6 +31,9 @@ version = {attr = "graph_digitizer.__version__"}
 [tool.setuptools.packages.find]
 include = ["graph_digitizer*"]
 
+[tool.setuptools.package-data]
+graph_digitizer = ["review/*.css", "review/*.js", "review/*.html"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]

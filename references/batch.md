@@ -26,4 +26,12 @@ MCP exposes `digitize_batch(manifest_path, output_dir)`. Choose a fresh director
 
 Open `review.html` locally. Follow the verification image links and compare each with the source. Check warnings, counts and omitted bounds even on successful panels. `summary.json` indexes the numbered panel folders. Each contains `result.json`, plus `data.csv` and `verify.png` when available. For successful jobs, JSON retains the job, source file SHA-256, software version, metadata and calibration. The manifest snapshot preserves the supplied paths. Rerun from the original manifest location to resolve relative inputs.
 
+## Using the offline reviewer
+
+Open `review.html` with the numbered folders beside it. Each successful job has an unmarked `panel.png` and a `verify.png` of exactly the same size. The toolbar switches layers, adjusts opacity, zooms and resets the view. Click a table row to mark its image location. Click near a plotted point to find its row. The displayed cursor readings use the fitted axes. Do not use extrapolated cursor positions without checking against the source.
+
+- Mark each panel as accepted, recheck, excluded or pending. Incomplete results cannot be accepted. These decisions belong to the current session until you choose **Save review**. Import the downloaded JSON to restore notes in that same batch. An unrelated review file is rejected.
+- **Export accepted** creates a separate CSV containing only accepted panels, their source names, page numbers, review notes, source fingerprints and supplied metadata. This is a union of columns across different plot types. Separate incompatible variables or units before analysis. Text beginning with a formula prefix gets an apostrophe in this spreadsheet-oriented export. The original data files stay unchanged.
+- The report includes the input data and may include sensitive filenames or metadata. Keep the entire directory local unless authorized to share it. Do not edit the generated files in place.
+
 Exit 0 means every panel produced the requested data for review. Exit 1 means at least one panel was incomplete. Exit 2 indicates a command or manifest error. Invalid manifests and nonempty output folders are rejected before extraction. A failed panel does not suppress the rest. Do not pool partial results. Keep source paths and any private annotations local unless authorized to share them.

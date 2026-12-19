@@ -1,6 +1,6 @@
 """Graph value digitizer package for native-vision agents and desktop use."""
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 from .core import (
     calibrate_axes,

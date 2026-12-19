@@ -178,6 +178,7 @@ def read_features(
         "page": page.number + 1,
         "dpi": panel.dpi,
         "rect_pts": list(panel.clip),
+        "render_origin": [panel.pixels.x0,panel.pixels.y0],
         "image_size": panel.size,
         "calibration_pts": axis.to_dict(),
         "calibration": px_axis.to_dict(),
